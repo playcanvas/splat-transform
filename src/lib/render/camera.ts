@@ -9,6 +9,10 @@ import { Vec3 } from 'playcanvas';
  *   camera position. `fovY` is unused (the projection covers the entire
  *   sphere); `width` must equal `2 × height` (standard 2:1 panorama
  *   aspect). Splats are culled by radial distance `r <= near`.
+ * - `ortho` — orthographic (parallel) projection, `orthoHeight` world
+ *   units from the image centre to its top edge. `fovY` is unused. Splats
+ *   are culled by camera-space `cz <= near`; `near` may be zero or
+ *   negative, so a camera inside the scene still sees what is behind it.
  *
  * For both modes the `right`/`down`/`forward` basis derived from
  * `position`, `target`, and `up` defines the orientation. In equirect
@@ -16,7 +20,7 @@ import { Vec3 } from 'playcanvas';
  * and image-x = width/2 maps to the forward direction; image-y = 0 is
  * the zenith and image-y = height is the nadir.
  */
-type Projection = 'pinhole' | 'equirect';
+type Projection = 'pinhole' | 'equirect' | 'ortho';
 
 /**
  * Parameters describing a camera for headless splat rendering.
@@ -44,11 +48,13 @@ type RenderCamera = {
     up: Vec3;
     /** Vertical field of view in radians. Used only for `pinhole` projection. */
     fovY: number;
+    /** Half the image height in world units. Used only for `ortho` projection. */
+    orthoHeight?: number;
     /** Output image width in pixels. Equirect requires `width === 2 × height`. */
     width: number;
     /** Output image height in pixels. */
     height: number;
-    /** Near clipping distance in world units. For pinhole, splats with `cz <= near` are culled; for equirect, splats with radial `r <= near`. */
+    /** Near clipping distance in world units. For pinhole and ortho, splats with `cz <= near` are culled; for equirect, splats with radial `r <= near`. */
     near: number;
     /** Horizontal shift of the projected image in pixels. Pinhole only. */
     offsetX?: number;
@@ -82,9 +88,9 @@ type CameraBasis = {
     down: Vec3;
     /** Camera-space +Z axis in world coords (into the scene). */
     forward: Vec3;
-    /** Horizontal focal length in pixels. */
+    /** Horizontal focal length in pixels (pixels per world unit for ortho). */
     focalX: number;
-    /** Vertical focal length in pixels. */
+    /** Vertical focal length in pixels (pixels per world unit for ortho). */
     focalY: number;
     /** Projection shift in pixels, for off-axis pinhole views. */
     offsetX?: number;
@@ -129,9 +135,16 @@ const buildCameraBasis = (camera: RenderCamera): CameraBasis => {
     let focalY = 0;
     // Default to pinhole when projection is omitted — keeps existing JS
     // callers (no TS type-checking against the new field) working.
-    if ((camera.projection ?? 'pinhole') === 'pinhole') {
+    const projection = camera.projection ?? 'pinhole';
+    if (projection === 'pinhole') {
         const halfTanY = Math.tan(camera.fovY * 0.5);
         focalY = (camera.height * 0.5) / halfTanY;
+        focalX = focalY;
+    } else if (projection === 'ortho') {
+        if (!(camera.orthoHeight! > 0)) {
+            throw new Error(`Invalid orthoHeight: ${camera.orthoHeight}. Must be > 0 for an ortho camera.`);
+        }
+        focalY = (camera.height * 0.5) / camera.orthoHeight!;
         focalX = focalY;
     }
 
@@ -148,40 +161,72 @@ const buildCameraBasis = (camera: RenderCamera): CameraBasis => {
 };
 
 /**
- * Sample a circular lens with parallel, off-axis pinhole views. Projection
- * shifts keep every point on the focus plane at the same image position.
+ * Offset a pinhole camera to a point of its lens: a parallel, off-axis view
+ * whose projection shift keeps every point on the focus plane at the same
+ * image position, so averaging such views over the lens integrates
+ * defocus. `(x, y)` is the point in the unit disc, along the camera's
+ * right and down axes; `radius` scales it to the lens radius in scene
+ * units.
  *
  * @param camera - Pinhole camera with a positive focusDistance.
  * @param radius - Lens radius in scene units.
- * @param samples - Positive number of equally weighted aperture samples.
- * @returns Views to composite separately and average in floating point.
- * @ignore
+ * @param x - Lens point along the camera's right axis, in [-1, 1].
+ * @param y - Lens point along the camera's down axis, in [-1, 1].
+ * @param basis - The camera's basis, if already built.
+ * @returns The offset camera.
  */
-const buildApertureCameras = (camera: RenderCamera, radius: number, samples: number): RenderCamera[] => {
-    const basis = buildCameraBasis(camera);
-    const goldenAngle = Math.PI * (3 - Math.sqrt(5));
-    const triple = samples > 1 && samples % 2 !== 0 ? 3 : 0;
-    return Array.from({ length: samples }, (_, i) => {
-        // Opposite pairs and an optional equilateral triple keep the lens
-        // centered. Each group samples the midpoint of its share of disk
-        // area, avoiding a sharp center contribution for odd counts > 1.
-        const pair = Math.floor((i - triple) / 2);
-        const area = i < triple ? 1.5 : triple + 2 * pair + 1;
-        const r = samples === 1 ? 0 : radius * Math.sqrt(area / samples);
-        const angle = i < triple ? (i * 2 * Math.PI) / 3 : pair * goldenAngle;
-        const sign = i < triple || (i - triple) % 2 === 0 ? 1 : -1;
-        const x = sign * r * Math.cos(angle);
-        const y = sign * r * Math.sin(angle);
-        const offset = basis.right.clone().mulScalar(x).add(basis.down.clone().mulScalar(y));
-        return {
-            ...camera,
-            position: camera.position.clone().add(offset),
-            target: camera.target.clone().add(offset),
-            offsetX: (camera.offsetX ?? 0) + (basis.focalX * x) / camera.focusDistance!,
-            offsetY: (camera.offsetY ?? 0) + (basis.focalY * y) / camera.focusDistance!,
-            apertureScale: 0
-        };
-    });
+const lensCamera = (
+    camera: RenderCamera,
+    radius: number,
+    x: number,
+    y: number,
+    basis = buildCameraBasis(camera)
+): RenderCamera => {
+    const ox = x * radius;
+    const oy = y * radius;
+    const offset = basis.right.clone().mulScalar(ox).add(basis.down.clone().mulScalar(oy));
+    return {
+        ...camera,
+        position: camera.position.clone().add(offset),
+        target: camera.target.clone().add(offset),
+        offsetX: (camera.offsetX ?? 0) + (basis.focalX * ox) / camera.focusDistance!,
+        offsetY: (camera.offsetY ?? 0) + (basis.focalY * oy) / camera.focusDistance!,
+        apertureScale: 0
+    };
 };
 
-export { type Projection, type RenderCamera, type CameraBasis, buildCameraBasis, buildApertureCameras };
+/**
+ * Points of the unit disc that sample a circular lens evenly: each point
+ * takes the midpoint of its share of the disc area along a golden-angle
+ * spiral, in opposite pairs, with an equilateral triple first when the
+ * count is odd, so the set is centered and has the uniform disc's second
+ * moment.
+ *
+ * @param samples - Positive number of points.
+ * @returns `[x0, y0, x1, y1, ...]`, the triple (if any) first, then the pairs.
+ * @ignore
+ */
+const aperturePoints = (samples: number): Float64Array => {
+    const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+    const triple = samples > 1 && samples % 2 !== 0 ? 3 : 0;
+    const points = new Float64Array(samples * 2);
+    for (let i = 0; i < samples; i++) {
+        const pair = Math.floor((i - triple) / 2);
+        const area = i < triple ? 1.5 : triple + 2 * pair + 1;
+        const r = samples === 1 ? 0 : Math.sqrt(area / samples);
+        const angle = i < triple ? (i * 2 * Math.PI) / 3 : pair * goldenAngle;
+        const sign = i < triple || (i - triple) % 2 === 0 ? 1 : -1;
+        points[i * 2] = sign * r * Math.cos(angle);
+        points[i * 2 + 1] = sign * r * Math.sin(angle);
+    }
+    return points;
+};
+
+export {
+    type Projection,
+    type RenderCamera,
+    type CameraBasis,
+    aperturePoints,
+    buildCameraBasis,
+    lensCamera
+};

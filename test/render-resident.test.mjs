@@ -37,6 +37,12 @@ after(() => {
 
 const TIERS = ['resident', 'streamed-gpu', 'streamed-cpu'];
 
+// the mean of explicit views: a fixed shutter-only frame visits its sample
+// times in order, the centres of equal strata, so each view takes one
+const renderViews = async (renderer, views) => (await renderer.renderFrame({
+    camera: (t) => views[Math.floor(t * views.length)], motion: true, lens: false, samples: views.length
+})).pixels;
+
 /**
  * Deterministic scene on a 1/64 grid: `n` gaussians in [-4, 4]³ plus a
  * group behind a camera at z = 10 (z in [10.5, 14]), one gaussian whose
@@ -182,7 +188,7 @@ describe('scene renderer tiers agree', () => {
         const { Column, DataTable, dataTableToChunkSource } = await import('../src/lib/index.js');
         const { createChunkDataPool } = await import('../src/lib/chunk/index.js');
         const { SceneRenderer } = await import('../src/lib/render/index.js');
-        const { buildApertureCameras } = await import('../src/lib/render/camera.js');
+        const { lensCamera } = await import('../src/lib/render/camera.js');
         const n = 40 * 80;
         const values = {
             x: 0, y: 0, z: 0,
@@ -209,13 +215,14 @@ describe('scene renderer tiers agree', () => {
             await renderer.upload();
             try {
                 const sharp = await renderer.render(camera);
-                const blurred = await renderer.renderSlices(buildApertureCameras(camera, 1, 64));
+                const lens = (c, samples) => renderer.renderFrame({ camera: (t, x, y) => lensCamera(c, 1, x, y), motion: false, lens: true, samples }).then((f) => f.pixels);
+                const blurred = await lens(camera, 64);
                 const red = (image, x) => image[(32 * 64 + x) * 4];
                 assert.equal(red(sharp, 36), 0, `${tier}: outside the sharp edge`);
                 assert.ok(red(blurred, 36) > 10, `${tier}: blur extends into the background`);
                 assert.ok(red(sharp, 28) > 240, `${tier}: opaque surface`);
                 assert.ok(red(blurred, 28) < 240, `${tier}: background blends through the edge`);
-                const focused = await renderer.renderSlices(buildApertureCameras({ ...camera, focusDistance: 2 }, 1, 32));
+                const focused = await lens({ ...camera, focusDistance: 2 }, 32);
                 for (let i = 0; i < sharp.length; i++) {
                     assert.ok(Math.abs(focused[i] - sharp[i]) <= 1, `${tier}: focus plane changed at byte ${i}`);
                 }
@@ -262,7 +269,7 @@ describe('scene renderer tiers agree', () => {
         }
     });
 
-    it('static pinhole, defocus and equirect are byte-identical in every tier', async (t) => {
+    it('static pinhole, defocus, equirect and ortho are byte-identical in every tier', async (t) => {
         if (!device) return t.skip('no WebGPU adapter available');
         const { Vec3 } = await import('playcanvas');
         const scene = await makeScene(20000, 7);
@@ -287,11 +294,15 @@ describe('scene renderer tiers agree', () => {
             height: 128,
             near: 0.125
         };
+        const ortho = { ...pinhole, projection: 'ortho', fovY: 0, orthoHeight: 5 };
         const cases = [
             ['static', pinhole],
             ['off-axis', { ...pinhole, offsetX: 17, offsetY: -9 }],
             ['defocus', { ...pinhole, focusDistance: 10, apertureScale: 2 }],
-            ['equirect', equirect]
+            ['equirect', equirect],
+            ['ortho', ortho],
+            // inside the scene with a negative near plane: gaussians behind the eye still draw
+            ['ortho inside', { ...ortho, position: new Vec3(0, 0, 1), target: new Vec3(0, 0, -1), near: -20 }]
         ];
 
         for (const [label, camera] of cases) {
@@ -356,7 +367,7 @@ describe('scene renderer tiers agree', () => {
                 });
                 await renderer.upload();
                 try {
-                    const image = await renderer.renderSlices([camera, empty]);
+                    const image = await renderViews(renderer, [camera, empty]);
                     const pixel = Array.from(image.subarray((8 * 16 + 8) * 4, (8 * 16 + 8) * 4 + 4));
                     const alpha = (1 + bgAlpha) / 2;
                     const linear = ((color + 0.055) / 1.055) ** 2.4;
@@ -397,7 +408,7 @@ describe('scene renderer tiers agree', () => {
         for (const tier of TIERS) {
             const renderer = await makeRenderer(scene, slices[0], tier);
             try {
-                const gpu = await renderer.renderSlices(slices);
+                const gpu = await renderViews(renderer, slices);
                 assert.ok(countForeground(gpu) > 1000, `${tier}: scene should cover the frame`);
 
                 // Reference: each slice rendered alone and the 8-bit results
@@ -420,7 +431,7 @@ describe('scene renderer tiers agree', () => {
 
                 // The colour-space round trip can move a value across an
                 // 8-bit rounding boundary, but must not visibly change it.
-                const twice = await renderer.renderSlices([slices[0], slices[0]]);
+                const twice = await renderViews(renderer, [slices[0], slices[0]]);
                 const single = await renderer.render(slices[0]);
                 for (let p = 0; p < single.length; p++) {
                     assert.ok(Math.abs(twice[p] - single[p]) <= 1, `${tier}: identical slices at ${p}`);
@@ -455,63 +466,61 @@ describe('scene renderer tiers agree', () => {
             }
         }
     });
-});
-
-describe('pair prefix unwrap', () => {
-    it('recovers prefixes past 2^32 from the u32 scan', async () => {
-        const { unwrapPrefixes } = await import('../src/lib/gpu/gpu-scene-rasterizer.js');
-        // Four blocks of 1.5 billion pairs: the true prefixes 0, 1.5e9, 3e9,
-        // 4.5e9 and total 6e9 wrap twice in u32.
-        const block = 1.5e9;
-        const truth = [0, block, 2 * block, 3 * block, 4 * block];
-        const wrapped = truth.map(v => v % 2 ** 32);
-        const out = new Float64Array(5);
-        unwrapPrefixes(Uint32Array.from(wrapped.slice(0, 4)), 4, wrapped[4], out);
-        assert.deepStrictEqual(Array.from(out), truth);
-
-        // Exactly 2^32 pairs: the total reads back as 0.
-        unwrapPrefixes(Uint32Array.from([0, 2 ** 31]), 2, 0, out);
-        assert.deepStrictEqual(Array.from(out.subarray(0, 3)), [0, 2 ** 31, 2 ** 32]);
-
-        // Empty blocks repeat a prefix without wrapping.
-        unwrapPrefixes(Uint32Array.from([0, 7, 7, 9]), 4, 9, out);
-        assert.deepStrictEqual(Array.from(out.subarray(0, 5)), [0, 7, 7, 9, 9]);
-    });
-});
-
-describe('pair-sort capacity', () => {
-    it('reserves complete sorter workgroups when pair counts grow between views', async () => {
-        const { GpuSceneRasterizer } = await import('../src/lib/gpu/gpu-scene-rasterizer.js');
-        const stop = new Error('stop after checking sort allocation');
-        for (const granularity of [2048, 3840]) {
-            let allocatedGroups = 0;
-            let allocatedElements = 0;
-            const sorter = {
-                capacity: 0,
-                prepareIndirect: () => new Uint32Array([1, granularity, 0, 0]),
-                sort(_keys, count) {
-                    // Model the engine's allocation contract: changing capacity
-                    // within the same workgroup count does not resize buffers.
-                    const effective = Math.max(count, this.capacity);
-                    const groups = Math.ceil(effective / granularity);
-                    if (groups !== allocatedGroups) {
-                        allocatedGroups = groups;
-                        allocatedElements = effective;
-                    }
-                    assert.ok(count <= allocatedElements, `${granularity}: ${count} elements exceed ${allocatedElements} allocated`);
-                    throw stop;
-                }
-            };
-            const rasterizer = {
-                device: {}, radixSort: sorter,
-                ensurePairCapacity() {}, dispatch2D() {},
-                totalReadback: new Uint32Array(1),
-                totalPairsBuffer: { write() {} },
-                emitCompute: { setParameter() {} }
-            };
-            for (const count of [3800, 4097, 6000, 7681, 8000, 4000]) {
-                assert.throws(() => GpuSceneRasterizer.prototype.rasterizeCut.call(rasterizer, 0, 1, 0, count, 1, 1), err => err === stop);
+    it('an out-of-memory error from the survivor sorter falls back to a streamed tier', async (t) => {
+        if (!device) return t.skip('no WebGPU adapter available');
+        const { Vec3 } = await import('playcanvas');
+        const { SceneRenderer } = await import('../src/lib/render/index.js');
+        const scene = await makeScene(500, 12);
+        const camera = {
+            position: new Vec3(0, 0, 10),
+            target: new Vec3(0, 0, 0),
+            up: new Vec3(0, 1, 0),
+            fovY: Math.PI / 3,
+            width: 64,
+            height: 64,
+            near: 0.125
+        };
+        const renderer = new SceneRenderer(device, scene.source, scene.pool, {
+            projection: 'pinhole',
+            width: camera.width,
+            height: camera.height,
+            background
+        });
+        // The device reports out-of-memory for the error scope in which the
+        // survivor sorter first allocates: the resident upload must catch it
+        // (and fall back) rather than meet it on the first render. The upload
+        // replaces the sorter, so the patch goes on its class
+        const proto = Object.getPrototypeOf(renderer.raster.sorter._impl);
+        const allocate = proto._allocateBuffers;
+        let failNext = true;
+        let pending = false;
+        proto._allocateBuffers = function (...args) {
+            if (failNext) {
+                failNext = false;
+                pending = true;
             }
+            return allocate.apply(this, args);
+        };
+        const wgpu = device.wgpu;
+        const popErrorScope = wgpu.popErrorScope;
+        wgpu.popErrorScope = async function () {
+            const error = await popErrorScope.call(this);
+            if (pending) {
+                pending = false;
+                return { message: 'simulated sorter out-of-memory' };
+            }
+            return error;
+        };
+        try {
+            const tier = await renderer.upload();
+            assert.notStrictEqual(tier, 'resident', 'the sorter failure is caught in the resident upload');
+            assert.strictEqual(pending, false, 'the failure surfaced inside an error scope');
+            const image = await renderer.render(camera);
+            assert.ok(countForeground(image) > 0, `${tier}: renders the scene`);
+        } finally {
+            wgpu.popErrorScope = popErrorScope;
+            proto._allocateBuffers = allocate;
+            renderer.destroy();
         }
     });
 });

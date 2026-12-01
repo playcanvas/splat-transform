@@ -33,7 +33,7 @@ class SortScratch {
  * (front-to-back) so splats are streamed in correct blend
  * order. Mutates `candidateIndices` in place.
  *
- * Depth metric depends on the projection. Pinhole uses
+ * Depth metric depends on the projection. Pinhole and ortho use
  * `forward · (pos − eye)` (camera-space z). Equirect uses radial
  * distance `‖pos − eye‖` — the natural front-to-back ordering for a
  * spherical projection, since "in front of" is defined per direction
@@ -64,7 +64,7 @@ const sortCandidatesByDepth = (
         ey = camera.eye.y,
         ez = camera.eye.z;
 
-    if (projection === 'pinhole') {
+    if (projection !== 'equirect') {
         const fx = camera.forward.x,
             fy = camera.forward.y,
             fz = camera.forward.z;

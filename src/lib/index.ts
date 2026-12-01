@@ -106,6 +106,26 @@ export type { WriteImageOptions, WriteVoxelOptions, VoxelMetadata } from './writ
 export { loadCameraTrack } from './render/camera-track';
 export type { CameraTrack, TrackPose } from './render/camera-track';
 
+// Frame rendering: a source's gaussians held by the renderer (SceneRenderer),
+// or gaussians read in place from the caller's GPU resources (GaussianRenderer),
+// with fixed or adaptive shutter and lens sampling
+export { GaussianRenderer, QUALITY_ERROR, SceneRenderer, buildCameraBasis, lensCamera } from './render';
+export type {
+    CameraBasis,
+    FrameSampling,
+    GaussianInput,
+    GaussianInputBinding,
+    GaussianInputPart,
+    GaussianRendererOptions,
+    Projection,
+    RenderCamera,
+    RenderedFrame,
+    RenderOptions,
+    SamplingQuality,
+    SceneRendererOptions,
+    SceneTier
+} from './render';
+
 // ---------------------------------------------------------------------------
 // Infrastructure
 // ---------------------------------------------------------------------------

@@ -3,32 +3,38 @@ import type { GraphicsDevice } from 'playcanvas';
 import { colorStride } from '../chunk';
 import type { ChunkDataPool, ChunkSource, SHBands } from '../chunk';
 import { GpuSceneRasterizer, ResidentUploadError } from '../gpu/gpu-scene-rasterizer';
-import type { SceneView, SortedOrder, StreamedRange } from '../gpu/gpu-scene-rasterizer';
+import type { RenderedFrame, RenderOptions, SceneView, SortedOrder, StreamedRange } from '../gpu/gpu-scene-rasterizer';
 
 import { buildCameraBasis } from './camera';
 import type { Projection, RenderCamera } from './camera';
 import { TILE_SIZE, storageBindingLimit } from './config';
 import { SortScratch, sortCandidatesByDepth } from './preprocess';
+import { samplePlan } from './sampling';
+import type { FrameSampling } from './sampling';
 
 /**
  * Pixel budget of one group (sub-frame): 4096², a 256 MB running-state
- * buffer, or less where the device's storage binding cannot hold that.
- * Larger images render as a grid of groups; each group projects the whole
- * visible list again with the group's cull, which is cheap next to the
- * per-group binning and rasterization it saves.
+ * buffer and as much again for the colour target, or less where the
+ * device's storage binding or texture size cannot hold that. Larger images
+ * render as a grid of groups; each group projects the scene again with the
+ * group's cull.
  */
 const MAX_GROUP_PIXELS = 4096 * 4096;
 
-/** Bytes per pixel of the largest group-sized buffers: the running state and the slice accumulator. */
+/** Bytes per pixel of the largest group-sized buffers: the sample accumulators. */
 const STATE_BYTES_PER_PIXEL = 16;
 
-/** Bytes of the projection record per gaussian: the largest per-row working buffer. */
-const PROJECTION_BYTES = 12 * 4;
+/** Bytes of the cache record per gaussian: the largest per-row working buffer. */
+const CACHE_BYTES = 11 * 4;
 
-/** Per-gaussian working bytes besides the layers: projection records, coverage, scan offsets. */
-const WORKING_BYTES = PROJECTION_BYTES + 4 + 4;
+/**
+ * Per-gaussian working bytes besides the layers: the cache record, the
+ * depth key, the packed key and index, and the survivor sort's three
+ * ping-pong buffers.
+ */
+const WORKING_BYTES = CACHE_BYTES + 4 + 8 + 12;
 
-/** Per-gaussian bytes of the depth sort: keys plus the sorter's three ping-pong buffers. */
+/** Per-gaussian bytes of the streamed tier's whole-scene depth sort: keys plus the sorter's three ping-pong buffers. */
 const SORT_BYTES = 4 + 12;
 
 type BackgroundRGBA = {
@@ -36,6 +42,63 @@ type BackgroundRGBA = {
     g: number;
     b: number;
     a: number;
+};
+
+/**
+ * The group (sub-frame) size in tiles for an image: the whole image when
+ * it fits the pixel budget, one storage binding and the device's texture
+ * size, else a grid of groups. Equirect footprints wrap across the X axis,
+ * so its X extent is never split.
+ *
+ * @param device - The graphics device.
+ * @param projection - The projection.
+ * @param width - Image width in pixels.
+ * @param height - Image height in pixels.
+ * @returns Group width and height in tiles.
+ * @ignore
+ */
+const groupTiles = (
+    device: GraphicsDevice,
+    projection: Projection,
+    width: number,
+    height: number
+): { groupTilesX: number; groupTilesY: number } => {
+    const imageTilesX = Math.ceil(width / TILE_SIZE);
+    const imageTilesY = Math.ceil(height / TILE_SIZE);
+    const maxGroupPixels = Math.min(MAX_GROUP_PIXELS, storageBindingLimit(device) / STATE_BYTES_PER_PIXEL);
+    const maxGroupTiles = Math.floor(maxGroupPixels / (TILE_SIZE * TILE_SIZE));
+    const maxAxisTiles = Math.floor(((device as { maxTextureSize?: number }).maxTextureSize ?? 8192) / TILE_SIZE);
+    const groupTilesX = projection === 'equirect' ? imageTilesX : Math.min(imageTilesX, maxGroupTiles, maxAxisTiles);
+    const groupTilesY = Math.min(imageTilesY, Math.floor(maxGroupTiles / groupTilesX), maxAxisTiles);
+    if (groupTilesY < 1 || groupTilesX > maxAxisTiles) {
+        throw new Error(
+            `SceneRenderer: a ${width}-pixel row exceeds the device's storage binding or texture size limit`
+        );
+    }
+    return { groupTilesX, groupTilesY };
+};
+
+/**
+ * A rasterizer view of a camera, checked against the renderer's projection
+ * and size.
+ *
+ * @param camera - The camera.
+ * @param projection - The renderer's projection.
+ * @param width - The renderer's image width.
+ * @param height - The renderer's image height.
+ * @returns The view.
+ * @ignore
+ */
+const cameraView = (camera: RenderCamera, projection: Projection, width: number, height: number): SceneView => {
+    if ((camera.projection ?? 'pinhole') !== projection || camera.width !== width || camera.height !== height) {
+        throw new Error("SceneRenderer: camera projection or size differs from the renderer's");
+    }
+    return {
+        basis: buildCameraBasis(camera),
+        near: camera.near,
+        focusDistance: camera.focusDistance ?? 0,
+        apertureScale: camera.apertureScale ?? 0
+    };
 };
 
 /**
@@ -67,21 +130,21 @@ type SceneRendererOptions = {
 
 /**
  * Bytes of GPU memory the resident tier holds for a scene: the three layers
- * as stored plus the per-splat working buffers (projection records,
- * coverage, scan offsets, depth keys and the depth sort's ping-pong buffers).
+ * as stored plus the per-splat working buffers (cache records, depth keys,
+ * the packed keys and indices and the sort's ping-pong buffers).
  *
  * @param numSplats - Row count.
  * @param numSHBands - SH bands above DC.
  * @returns Resident bytes.
  */
 const residentSceneBytes = (numSplats: number, numSHBands: SHBands): number => {
-    return numSplats * (12 + 32 + colorStride(numSHBands) + WORKING_BYTES + SORT_BYTES);
+    return numSplats * (12 + 32 + colorStride(numSHBands) + WORKING_BYTES);
 };
 
 /**
  * Whether a scene's resident buffers each fit one storage binding on this
- * device: the largest per-splat buffer is the projection record or the
- * colour layer.
+ * device: the largest per-splat buffer is the cache record or the colour
+ * layer.
  *
  * @param device - The graphics device.
  * @param numSplats - Row count.
@@ -89,7 +152,7 @@ const residentSceneBytes = (numSplats: number, numSHBands: SHBands): number => {
  * @returns True when every per-scene buffer fits a binding.
  */
 const residentSceneFits = (device: GraphicsDevice, numSplats: number, numSHBands: SHBands): boolean => {
-    return Math.max(PROJECTION_BYTES, colorStride(numSHBands)) * numSplats <= storageBindingLimit(device);
+    return Math.max(CACHE_BYTES, colorStride(numSHBands)) * numSplats <= storageBindingLimit(device);
 };
 
 /**
@@ -130,22 +193,10 @@ class SceneRenderer {
         this.options = options;
         this.numSplats = source.meta.lodCounts[0];
         this.numSHBands = source.meta.shBands;
-        const perRow = Math.max(PROJECTION_BYTES, colorStride(this.numSHBands));
+        const perRow = Math.max(CACHE_BYTES, colorStride(this.numSHBands));
         this.rangeRows = Math.max(1, Math.min(pool.chunkSize, Math.floor(storageBindingLimit(device) / perRow)));
 
-        const imageTilesX = Math.ceil(options.width / TILE_SIZE);
-        const imageTilesY = Math.ceil(options.height / TILE_SIZE);
-        // Group tiles within the pixel budget and one storage binding.
-        // Equirect binning wraps the X axis, so its X extent is never split.
-        const maxGroupPixels = Math.min(MAX_GROUP_PIXELS, storageBindingLimit(device) / STATE_BYTES_PER_PIXEL);
-        const maxGroupTiles = Math.floor(maxGroupPixels / (TILE_SIZE * TILE_SIZE));
-        const groupTilesX = options.projection === 'equirect' ? imageTilesX : Math.min(imageTilesX, maxGroupTiles);
-        const groupTilesY = Math.min(imageTilesY, Math.floor(maxGroupTiles / groupTilesX));
-        if (groupTilesY < 1) {
-            throw new Error(
-                `SceneRenderer: a ${options.width}-pixel tile row exceeds the device's storage binding limit`
-            );
-        }
+        const { groupTilesX, groupTilesY } = groupTiles(device, options.projection, options.width, options.height);
         const bg = options.background;
         this.raster = new GpuSceneRasterizer(device, {
             numSHBands: this.numSHBands,
@@ -175,7 +226,7 @@ class SceneRenderer {
         const { device, source, pool, options, numSplats: n, numSHBands: bands } = this;
         const budget = options.residentBudget ?? Infinity;
         const forced = options.tier;
-        const rangeBytes = this.rangeRows * (12 + 32 + colorStride(bands) + WORKING_BYTES + 4);
+        const rangeBytes = this.rangeRows * (12 + 32 + colorStride(bands) + WORKING_BYTES);
 
         if (
             forced === 'resident' ||
@@ -218,38 +269,41 @@ class SceneRenderer {
      * size the renderer was built with.
      * @returns RGBA bytes, `width × height × 4`.
      */
-    render(camera: RenderCamera): Promise<Uint8Array> {
-        return this.renderSlices([camera]);
+    async render(camera: RenderCamera): Promise<Uint8Array> {
+        return (await this.renderFrame({ camera: () => camera, motion: false, lens: false })).pixels;
     }
 
     /**
-     * Render the mean of several views: shutter or aperture samples,
-     * each composited separately with its own visibility,
-     * accumulated on the GPU in premultiplied linear light and quantized once.
+     * Render one frame sampling the shutter and the lens: a fixed number of
+     * samples, or adaptively until the estimated error reaches the quality
+     * target (see {@link FrameSampling}).
      *
-     * @param cameras - The samples; same constraints as {@link render}.
-     * @returns RGBA bytes, `width × height × 4`.
+     * @param sampling - The frame's cameras and sampling.
+     * @param options - Abort and progress (see {@link RenderOptions}).
+     * @returns The frame's RGBA bytes, `width × height × 4`, and the samples it took.
      */
-    renderSlices(cameras: RenderCamera[]): Promise<Uint8Array> {
+    renderFrame(sampling: FrameSampling, options?: RenderOptions): Promise<RenderedFrame> {
+        return this.renderPlan(
+            samplePlan(sampling, (camera) => this.toView(camera)),
+            options
+        );
+    }
+
+    private toView(camera: RenderCamera): SceneView {
+        return cameraView(camera, this.options.projection, this.options.width, this.options.height);
+    }
+
+    private renderPlan(
+        plan: Parameters<GpuSceneRasterizer['render']>[0],
+        options?: RenderOptions
+    ): Promise<RenderedFrame> {
         if (!this.tier) {
             throw new Error('SceneRenderer: upload before render');
         }
-        const { projection, width, height } = this.options;
-        const views = cameras.map((camera) => {
-            if ((camera.projection ?? 'pinhole') !== projection || camera.width !== width || camera.height !== height) {
-                throw new Error("SceneRenderer: camera projection or size differs from the renderer's");
-            }
-            return {
-                basis: buildCameraBasis(camera),
-                near: camera.near,
-                focusDistance: camera.focusDistance ?? 0,
-                apertureScale: camera.apertureScale ?? 0
-            };
-        });
         if (this.tier === 'resident') {
-            return this.raster.render(views);
+            return this.raster.render(plan, options);
         }
-        return this.raster.renderStreamed(views, (view) => this.ranges(view));
+        return this.raster.renderStreamed(plan, (view) => this.ranges(view), options);
     }
 
     /**
@@ -315,7 +369,7 @@ class SceneRenderer {
         const { eye, forward } = basis;
         const n = this.numSplats;
         let count = 0;
-        if (this.options.projection === 'pinhole') {
+        if (this.options.projection !== 'equirect') {
             for (let i = 0; i < n; i++) {
                 const cz = forward.x * (x[i] - eye.x) + forward.y * (y[i] - eye.y) + forward.z * (z[i] - eye.z);
                 if (cz > near) candidates[count++] = i;
@@ -339,4 +393,13 @@ class SceneRenderer {
     }
 }
 
-export { SceneRenderer, residentSceneBytes, residentSceneFits, type SceneRendererOptions, type SceneTier };
+export {
+    SceneRenderer,
+    WORKING_BYTES,
+    cameraView,
+    groupTiles,
+    residentSceneBytes,
+    residentSceneFits,
+    type SceneRendererOptions,
+    type SceneTier
+};

@@ -1,73 +1,107 @@
 import type { GraphicsDevice } from 'playcanvas';
 import {
+    BLENDEQUATION_ADD,
+    BLENDMODE_DST_ALPHA,
+    BLENDMODE_ONE,
+    BLENDMODE_ONE_MINUS_SRC_ALPHA,
+    BLENDMODE_ZERO,
+    BUFFER_STATIC,
     BUFFERUSAGE_COPY_DST,
     BUFFERUSAGE_COPY_SRC,
+    CULLFACE_NONE,
+    FILTER_NEAREST,
+    INDEXFORMAT_UINT16,
+    PIXELFORMAT_RGBA16F,
+    PIXELFORMAT_RGBA32F,
+    PRIMITIVE_TRIANGLES,
+    SAMPLETYPE_UNFILTERABLE_FLOAT,
+    SEMANTIC_POSITION,
     SHADERLANGUAGE_WGSL,
     SHADERSTAGE_COMPUTE,
+    SHADERSTAGE_FRAGMENT,
+    SHADERSTAGE_VERTEX,
+    TEXTUREDIMENSION_2D,
+    TYPE_FLOAT32,
+    UNIFORMTYPE_UINT,
+    UNIFORMTYPE_UVEC4,
     BindGroupFormat,
     BindStorageBufferFormat,
+    BindTextureFormat,
     BindUniformBufferFormat,
+    BlendState,
+    Color,
     Compute,
     ComputeRadixSort,
+    DepthState,
+    DrawCommands,
+    IndexBuffer,
+    RenderPass,
+    RenderTarget,
     Shader,
     StorageBuffer,
+    Texture,
     UniformBufferFormat,
-    Vec2
+    UniformFormat,
+    Vec2,
+    VertexBuffer,
+    VertexFormat
 } from 'playcanvas';
 
 import { colorStride, SH_REST_COUNTS } from '../chunk';
 import type { ChunkData, ChunkDataPool, ChunkLayer, ChunkSource, ReadRequest, SHBands } from '../chunk';
 import type { CameraBasis, Projection } from '../render/camera';
-import {
-    AA_FILTER_COV,
-    PAIR_BUFFER_BUDGET_BYTES,
-    PAIR_BUFFER_TOTAL_BYTES_PER_ELEMENT,
-    TILE_SIZE,
-    storageBindingLimit
-} from '../render/config';
+import { AA_FILTER_COV, MIN_ALPHA, TILE_SIZE } from '../render/config';
+import { isCheckpoint } from '../render/sampling';
 
-import { accumulateWgsl } from './shaders/accumulate';
+import { inputContractWgsl } from './gaussian-input';
+import type { GaussianInput, GaussianInputBinding, GaussianInputPart } from './gaussian-input';
+import { ERROR_BINS, ERROR_BINS_PER_LSB, accumulateWgsl, errorEstimateWgsl, resolveWgsl } from './shaders/accumulate';
 import { constantsChunk } from './shaders/chunks/constants';
 import { covariance3D } from './shaders/chunks/covariance-3d';
+import { groupPixel } from './shaders/chunks/group-pixel';
 import { jacobianEquirect } from './shaders/chunks/jacobian-equirect';
+import { jacobianOrtho } from './shaders/chunks/jacobian-ortho';
 import { jacobianPinhole } from './shaders/chunks/jacobian-pinhole';
+import { layerInputWgsl } from './shaders/chunks/layer-input';
 import { packRGBA8 } from './shaders/chunks/pack-rgba8';
 import { projectionEquirect } from './shaders/chunks/projection-equirect';
+import { projectionOrtho } from './shaders/chunks/projection-ortho';
 import { projectionPinhole } from './shaders/chunks/projection-pinhole';
 import { quatRotation } from './shaders/chunks/quat-rotation';
 import { shBand1 } from './shaders/chunks/sh-band-1';
 import { shBand2 } from './shaders/chunks/sh-band-2';
 import { shBand3 } from './shaders/chunks/sh-band-3';
 import { shBand4 } from './shaders/chunks/sh-band-4';
-import { tileAabbEquirect } from './shaders/chunks/tile-aabb-equirect';
-import { tileAabbPinhole } from './shaders/chunks/tile-aabb-pinhole';
-import { tileWalkEquirect } from './shaders/chunks/tile-walk-equirect';
-import { tileWalkPinhole } from './shaders/chunks/tile-walk-pinhole';
-import { clearStateWgsl } from './shaders/clear-state';
-import { depthKeysWgsl } from './shaders/depth-keys';
+import { depthKeysWgsl, sortableKeyWgsl } from './shaders/depth-keys';
 import { finalizeWgsl } from './shaders/finalize';
-import { findBoundariesWgsl } from './shaders/find-boundaries';
-import { initTileOffsetsWgsl } from './shaders/init-tile-offsets';
-import { projectWgsl } from './shaders/project';
-import { rasterizeBinnedWgsl } from './shaders/rasterize-binned';
-import { SCAN_BLOCK, scanBlocksWgsl, scanSumsWgsl } from './shaders/scan-blocks';
-import { tileBinEmitPairsWgsl } from './shaders/tile-bin-emit-pairs';
+import { COMPACT_BLOCK, quadCompactWgsl, quadCountWgsl, quadScanWgsl } from './shaders/quad-compact';
+import { QUADS_PER_INSTANCE, quadArgsWgsl, quadDrawWgsl } from './shaders/quad-draw';
+import { QUAD_CACHE_WORDS, quadProjectWgsl } from './shaders/quad-project';
 import { uniformsStruct, uniformFormatEntries } from './shaders/uniforms';
-
-/** 12 floats per projected splat: vec4 × 3. */
-const PROJECTION_STRIDE_F32 = 12;
 
 /** Floats per gaussian in the source's position and geometric layers. */
 const POSITION_F32 = 3;
 const GEOMETRIC_F32 = 8;
 
-/**
- * Pairs the range cutter aims for per sort: the shared pair-buffer budget
- * spread over the six pair-sized buffers (two here, four inside the radix
- * sort). Each instance also caps a range so every pair buffer fits one
- * storage binding; the budget is a target, the allocation is always exact.
- */
-const PAIR_BUDGET = Math.floor(PAIR_BUFFER_BUDGET_BYTES / PAIR_BUFFER_TOTAL_BYTES_PER_ELEMENT);
+// Raster entry points the engine keeps off its public GraphicsDevice type, and
+// BindGroup, which it does not export: drawing with a raw WGSL shader outside
+// an application needs both (the engine's shader preprocessing needs an
+// application's program library).
+type BindGroupLike = { update(): void; destroy(): void };
+type RasterDevice = GraphicsDevice & {
+    emptyBindGroup: BindGroupLike & {
+        constructor: new (device: GraphicsDevice, format: BindGroupFormat) => BindGroupLike;
+    };
+    setShader(shader: Shader): void;
+    setBindGroup(index: number, bindGroup: BindGroupLike): void;
+    getIndirectDrawSlot(count?: number): number;
+    getIndirectDispatchSlot(count?: number): number;
+    readonly indirectDrawBuffer: StorageBuffer;
+    readonly indirectDispatchBuffer: StorageBuffer;
+    // the next free indirect slots; the device recycles them at frame end
+    _indirectDrawNextIndex: number;
+    _indirectDispatchNextIndex: number;
+};
 
 /**
  * Thrown by the upload methods when the device reports out-of-memory for
@@ -85,7 +119,11 @@ class ResidentUploadError extends Error {
  * Fixed per-scene configuration of a {@link GpuSceneRasterizer}.
  */
 type SceneRasterizerOptions = {
-    /** Number of SH bands above DC (0–4). Selects the SH shader variant and sizes the colour layer. */
+    /**
+     * Number of SH bands above DC (0–4) of the rasterizer's own layer input:
+     * selects its SH shader variant and sizes the colour layer. Ignored with
+     * `input`, whose code evaluates its own colour.
+     */
     numSHBands: SHBands;
     /** Camera projection; fixed per instance (specialises the shaders). */
     projection: Projection;
@@ -93,9 +131,9 @@ type SceneRasterizerOptions = {
     imageWidth: number;
     imageHeight: number;
     /**
-     * Largest group (sub-frame) in tiles. Images beyond it render as a
-     * grid of groups sharing one projection pass each; the running-state
-     * and output buffers are sized to this.
+     * Largest group (sub-frame) in tiles of `TILE_SIZE` pixels. Images beyond
+     * it render as a grid of groups, each projected and drawn on its own; the
+     * colour target and the running-state buffers are sized to this.
      */
     groupTilesX: number;
     groupTilesY: number;
@@ -104,14 +142,27 @@ type SceneRasterizerOptions = {
     /** Draw opacity above 1 as 1 (no over-unity profile). Default false. */
     clampOpacity?: boolean;
     /**
-     * The scene was trained with anti-aliasing: filter each splat with
-     * `antiAliasFilterSize` instead of the dilation and scale its opacity by
-     * `sqrt(det Σ / det(Σ + filter))` so it draws the unfiltered mass, as the
-     * engine does for antialiased resources. Default false.
+     * The layer input's scene was trained with anti-aliasing: filter each
+     * splat with `antiAliasFilterSize` instead of the dilation and scale its
+     * opacity by `sqrt(det Σ / det(Σ + filter))` so it draws the unfiltered
+     * mass, as the engine does for antialiased resources. Default false. An
+     * external `input` flags this per gaussian instead.
      */
     aaCompensation?: boolean;
-    /** The filter of `aaCompensation`, in pixels². Default `AA_FILTER_COV` (0.1). */
+    /** The filter of anti-aliased gaussians, in pixels². Default `AA_FILTER_COV` (0.1). */
     antiAliasFilterSize?: number;
+    /**
+     * Order splats by distance from the camera rather than depth along its
+     * forward axis (pinhole and ortho; equirect always orders by distance).
+     * Default false.
+     */
+    radialSort?: boolean;
+    /**
+     * Read the gaussians from caller-owned GPU resources (see
+     * {@link GaussianInput}) instead of the source layers the upload methods
+     * fill. The parts are supplied later, by `useInput`.
+     */
+    input?: Pick<GaussianInput, 'wgsl' | 'bindings'>;
     /** RGBA background, each channel in [0, 1]. */
     bgR: number;
     bgG: number;
@@ -128,6 +179,51 @@ type SceneView = {
     near: number;
     focusDistance: number;
     apertureScale: number;
+};
+
+/**
+ * The samples of one frame. `views` renders exactly those views and
+ * averages them (one view is a plain render). Otherwise the frame is
+ * adaptive: `view(stream, k)` is sample `k` of one of two independent
+ * streams, which alternate until the 99th-percentile pixel error their
+ * disagreement estimates falls to `error` levels (checked at the counts
+ * `isCheckpoint` accepts) or `maxSamples` have rendered.
+ */
+type SamplePlan =
+    | { views: SceneView[] }
+    | {
+          view: (stream: number, k: number) => SceneView;
+          error: number;
+          maxSamples: number;
+      };
+
+/** A rendered frame: its pixels and the most samples any group of it took. */
+type RenderedFrame = {
+    pixels: Uint8Array;
+    samples: number;
+    /**
+     * Progress frames only: an estimate in [0, 1] of how far the frame has
+     * come, never decreasing. A fixed count reports the samples taken; an
+     * adaptive frame the larger of its samples against the cap and how far its
+     * estimated error has fallen, on a log scale, from the first estimate
+     * toward the target. Groups count in equal parts.
+     */
+    progress?: number;
+};
+
+/** Options of one frame's render. */
+type RenderOptions = {
+    /** Aborts the frame between samples, rejecting with the signal's reason. */
+    signal?: AbortSignal;
+    /**
+     * Receives the frame so far while a frame of several samples renders: the
+     * mean of the samples taken, and the groups already finished. The first
+     * comes after the first sample, the rest about every `progressInterval`
+     * of GPU time. `pixels` is reused: draw or copy it before returning.
+     */
+    onProgress?: (frame: RenderedFrame) => void;
+    /** Milliseconds of GPU time between progress frames; default 250, 0 for every sample. Each costs a resolve and a readback. */
+    progressInterval?: number;
 };
 
 /**
@@ -151,60 +247,68 @@ type SortedOrder = {
 /** Layers the rasterizer reads. */
 type SceneLayer = Extract<ChunkLayer, 'position' | 'geometric' | 'color'>;
 
-const numSHCoeffsPerChannel = (bands: number): number => {
-    return SH_REST_COUNTS[bands as SHBands] / 3;
+/** A depth-key or project compute bound to one input part: its gaussian count and the global index of its first. */
+type PartCompute = {
+    count: number;
+    base: number;
+    compute: Compute;
 };
 
 /**
- * Recover the true pair prefixes from the GPU's u32 scan, which wraps past
- * 2³² pairs in one pass. Each block adds far fewer than 2³², so a prefix
- * below its predecessor marks exactly one wrap; the grand total is treated
- * as the prefix past the last block.
+ * The 99th-percentile error of an error histogram: the upper edge of the
+ * bin where the cumulative count reaches 99% of the pixels, or infinity
+ * when that is the last bin, which also counts every larger error.
  *
- * @param prefix - Exclusive block prefixes as read back, `numBlocks` entries.
- * @param numBlocks - Blocks in the range.
- * @param total - The grand total as read back.
- * @param out - Receives `numBlocks + 1` true prefixes; the last is the true total.
+ * @param histogram - Pixel counts per bin.
+ * @returns The error, in 8-bit output levels.
  */
-const unwrapPrefixes = (prefix: Uint32Array, numBlocks: number, total: number, out: Float64Array): void => {
-    let carry = 0;
-    let previous = 0;
-    for (let b = 0; b <= numBlocks; b++) {
-        const wrapped = b < numBlocks ? prefix[b] : total;
-        if (wrapped < previous) carry += 2 ** 32;
-        previous = wrapped;
-        out[b] = wrapped + carry;
+const histogramP99 = (histogram: Uint32Array): number => {
+    let total = 0;
+    for (let b = 0; b < histogram.length; b++) total += histogram[b];
+    const target = 0.99 * total;
+    let cumulative = 0;
+    for (let b = 0; b < histogram.length - 1; b++) {
+        cumulative += histogram[b];
+        if (cumulative >= target) return (b + 1) / ERROR_BINS_PER_LSB;
     }
+    return Infinity;
 };
 
 /**
- * Scene splat rasterizer over a {@link ChunkSource}'s LOD 0.
+ * Splat rasterizer over gaussians on the GPU: a {@link ChunkSource}'s LOD 0
+ * the upload methods hold, or caller-owned resources read in place
+ * (`useInput`).
  *
- * Two ways to hold the scene, chosen by the caller:
+ * Ways to hold the scene, chosen by the caller:
  *
  * - **Resident** (`uploadScene`): the source's three layers are uploaded once
- *   as they are stored (position, geometric and colour records), and a render
- *   sends only the camera. The GPU keys every gaussian by view depth, radix
- *   sorts the keys (stable, identity payload, so ties break by row index as
- *   the CPU sort does) and gathers attributes in that order.
+ *   as they are stored, and a render sends only the camera.
+ * - **External** (`useInput`): the gaussians stay where the caller keeps
+ *   them, in one or more parts (see {@link GaussianInput}); nothing is
+ *   uploaded and nothing copied.
  * - **Streamed** (`uploadPositions` or `prepareStreamed`): only the position
  *   layer is resident, or nothing at all, and the caller streams the
- *   gaussians' records per pass in depth order in ranges the rasterizer
+ *   gaussians' records per pass in depth order, in ranges the rasterizer
  *   uploads into range-sized buffers. With the positions resident the GPU
  *   sorts and hands the order back (`sortedOrder`); otherwise the caller
- *   sorts. Attribute memory is bounded by the range size, so any scene whose
- *   positions fit renders.
+ *   sorts. Attribute memory is bounded by the range size.
  *
- * Either way, per render and group (sub-frame): project the gaussians of a
- * range in one dispatch → two-level block scan of their tile coverage → read
- * back the block prefixes and the total → pair buffers sized exactly (or the
- * range cut at scan-block boundaries so each sort stays within the pair
- * budget) → per cut: emit pairs, radix sort by tile, find tile boundaries,
- * rasterize → after the last range: finalize and read back the group. A
- * motion-blurred frame renders its shutter slices one after another per
- * group, accumulating each slice's composited colour in float on the GPU and
- * packing the mean on the last, so the frame costs one readback and
- * quantizes once.
+ * A render, per group (sub-frame) and sample: a projector compute reads
+ * every gaussian of a part (or range), culls it against the group, and
+ * writes its depth key and, if it survives, a cache record holding its
+ * screen centre, inverse 2D covariance, opacity and colour, at its global
+ * index → three compaction passes pack the survivors' keys and indices in
+ * index order → a stable radix sort orders them front to back (ties by
+ * index; streamed ranges arrive sorted and skip it) → one instanced draw
+ * blends a quad per survivor into a float colour target, front to back in
+ * transmittance form (rgb += colour × α × T, T ×= 1 − α), which finalize
+ * and accumulate read directly. Streamed ranges blend into the same
+ * target one after another. The target is RGBA32F where the device can
+ * blend it (`float32-blendable`), RGBA16F otherwise.
+ *
+ * Per gaussian (resident) it holds the cache record (44 bytes, 32 at f16),
+ * a depth key, the packed key and index, and the sorter's three ping-pong
+ * buffers (12 bytes): 68 bytes, 56 at f16.
  */
 class GpuSceneRasterizer {
     private device: GraphicsDevice;
@@ -212,68 +316,91 @@ class GpuSceneRasterizer {
     private shaders: Shader[] = [];
     private bgFormats: BindGroupFormat[] = [];
     private computes: Compute[] = [];
-    private radixSort: ComputeRadixSort;
-    private sortKeyBits: number;
-    /** Depth sort over the scene; separate from the tile sort so neither rebuilds its passes. */
+    /** Sorts the survivors of a pass, indirectly: their count stays on the GPU. */
+    private sorter: ComputeRadixSort;
+    /** Sorts the whole scene for `sortedOrder`; separate so neither rebuilds its passes. */
     private depthSort: ComputeRadixSort;
     private maxDispatchDim: number;
     private dispatchSize = new Vec2();
     private colorF32: number;
 
-    private depthKeysCompute: Compute;
-    private projectCompute: Compute;
-    private scanBlocksCompute: Compute;
-    private scanSumsCompute: Compute;
-    private emitCompute: Compute;
-    private initTileOffsetsCompute: Compute;
-    private clearStateCompute: Compute;
-    private findBoundariesCompute: Compute;
-    private rasterizeCompute: Compute;
+    private depthKeysShader: Shader;
+    private projectShader: Shader;
+    private countCompute: Compute;
+    private scanCompute: Compute;
+    private compactCompute: Compute;
+    /** Writes a pass's indirect draw and sort arguments from the survivor count. */
+    private argsCompute: Compute;
+    private argsShader: Shader;
+    private argsFormat: BindGroupFormat;
+    private drawCommands: DrawCommands;
     private finalizeCompute: Compute;
-    /** Slice accumulation, in place of finalize for multi-view frames. */
     private accumulateCompute: Compute;
+    private resolveCompute: Compute;
+    private errorCompute: Compute;
 
-    // Scene (set by the upload methods).
-    /** Gaussians in the scene: the depth sort's extent. */
+    // the draw
+    private drawShader: Shader;
+    private drawFormat: BindGroupFormat;
+    /** The draw's constants, see `QuadParams` in quad-draw.ts. */
+    private drawParams: StorageBuffer;
+    private drawParamsData = new ArrayBuffer(32);
+    private drawBindGroup: BindGroupLike;
+    private vertexBuffer: VertexBuffer;
+    private indexBuffer: IndexBuffer;
+    private colorTexture: Texture;
+    private renderTarget: RenderTarget;
+    /** Clears the target to no colour and full transmittance. */
+    private clearPass: RenderPass;
+    /** Draws into the target, keeping what is there. */
+    private drawPass: RenderPass;
+    private blend: BlendState;
+    /** The colour target's format: `PIXELFORMAT_RGBA32F`, or `PIXELFORMAT_RGBA16F` where the device cannot blend f32. */
+    readonly colorFormat: number;
+    // the active group's origin and minimum alpha, set with the uniforms
+    private groupOriginX = 0;
+    private groupOriginY = 0;
+    private minAlpha = MIN_ALPHA;
+
+    // Scene (set by the upload methods or useInput).
+    /** Gaussians in the scene. */
     private numSplats = 0;
-    /** Rows the per-pass working buffers hold: the scene when resident, one range when streamed. */
+    /** Rows the per-pass buffers hold: the scene when resident, one range when streamed. */
     private capacity = 0;
     private streamed = false;
-    /** The layers the project shader reads: the scene when resident, the current range when streamed. */
+    private ready = false;
+    /** The depth-key dispatch over the resident positions (streamed with the GPU sort only). */
+    private keyCompute: Compute | null = null;
+    /** Project dispatches, one per input part; streamed, one over the range buffers. */
+    private projectParts: PartCompute[] = [];
+    /** The layers the layer input reads: the scene when resident, the current range when streamed. */
     private positionBuffer: StorageBuffer | null = null;
     private geometricBuffer: StorageBuffer | null = null;
     private colorBuffer: StorageBuffer | null = null;
     /** The scene's positions for the depth keys when streaming with the GPU sort. */
     private scenePositionBuffer: StorageBuffer | null = null;
     private depthKeysBuffer: StorageBuffer | null = null;
-    /** Identity order for the streamed path: ranges arrive already sorted. */
-    private identityOrderBuffer: StorageBuffer | null = null;
-    private projBuffer: StorageBuffer | null = null;
-    private coverageBuffer: StorageBuffer | null = null;
-    private emitOffsetBuffer: StorageBuffer | null = null;
-    private blockSumsBuffer: StorageBuffer | null = null;
-    private blockPrefix = new Uint32Array(0);
-    /** True pairs before each block and the true total, unwrapped from the u32 scan. */
-    private blockBefore = new Float64Array(0);
-    private totalReadback = new Uint32Array(1);
+    private cacheBuffer: StorageBuffer | null = null;
+    /** Depth key per row at its index, the sentinel if dropped. */
+    private keysBuffer: StorageBuffer | null = null;
+    /** The live keys and their indices packed in index order: the sort's input. */
+    private compactKeysBuffer: StorageBuffer | null = null;
+    private compactIndicesBuffer: StorageBuffer | null = null;
+    private blockOffsetsBuffer: StorageBuffer | null = null;
     private orderReadback = new Uint32Array(0);
     private visibleReadback = new Uint32Array(1);
     private zero = new Uint32Array(1);
 
-    // Per-instance.
+    // Per instance.
     private visibleCountBuffer: StorageBuffer;
-    private tileOffsetsBuffer: StorageBuffer;
-    private totalPairsBuffer: StorageBuffer;
-    private runningStateBuffer: StorageBuffer;
+    /** Survivors of the last compaction. */
+    private survivorsBuffer: StorageBuffer;
     private outputBuffer: StorageBuffer;
-    private accumBuffer: StorageBuffer | null = null;
-    private tileKeysBuffer: StorageBuffer | null = null;
-    private splatValuesBuffer: StorageBuffer | null = null;
-    private pairCapacity = 0;
-    /** Most pairs per sort: the budget, or fewer where a pair buffer would exceed a binding. */
-    private pairCap: number;
-    /** Readback of one scan block's per-splat offsets, for cutting inside an oversized block. */
-    private blockOffsets = new Uint32Array(SCAN_BLOCK);
+    private accumABuffer: StorageBuffer | null = null;
+    private accumBBuffer: StorageBuffer | null = null;
+    private histogramBuffer: StorageBuffer;
+    private histogramZeros = new Uint32Array(ERROR_BINS);
+    private histogramReadback = new Uint32Array(ERROR_BINS);
 
     /** Pixels per group axis. */
     readonly groupPixelW: number;
@@ -284,40 +411,29 @@ class GpuSceneRasterizer {
         this.options = options;
         this.groupPixelW = options.groupTilesX * TILE_SIZE;
         this.groupPixelH = options.groupTilesY * TILE_SIZE;
-        // @ts-ignore - limits is a WebGPU-device property not on the public type.
         this.maxDispatchDim =
             (device as { limits?: { maxComputeWorkgroupsPerDimension?: number } }).limits
                 ?.maxComputeWorkgroupsPerDimension ?? 65535;
-        this.pairCap = Math.min(PAIR_BUDGET, Math.floor(storageBindingLimit(device) / 4));
-
-        // Direct-dispatch radix sort: the pair count is known on the CPU by
-        // the time each range sorts.
-        this.radixSort = new ComputeRadixSort(device);
-        const numTiles = options.groupTilesX * options.groupTilesY;
-        const { radixBits } = this.radixSort;
-        const passes = Math.max(1, Math.ceil(Math.log2(Math.max(2, numTiles)) / radixBits));
-        this.sortKeyBits = Math.min(passes, Math.floor(32 / radixBits)) * radixBits;
+        this.sorter = new ComputeRadixSort(device, { indirect: true });
         this.depthSort = new ComputeRadixSort(device);
 
-        const coeffs = numSHCoeffsPerChannel(options.numSHBands);
+        const coeffs = SH_REST_COUNTS[options.numSHBands] / 3;
         this.colorF32 = 3 + 3 * coeffs;
         const projection = options.projection;
 
         const cincludes = new Map<string, string>([
             ['uniformsStruct', uniformsStruct],
             ['constants', constantsChunk],
+            ['inputContract', inputContractWgsl],
+            ['sortableKey', sortableKeyWgsl],
+            ['groupPixel', groupPixel],
             ['packRGBA8', packRGBA8],
             ['projectionPinhole', projectionPinhole],
             ['projectionEquirect', projectionEquirect],
+            ['projectionOrtho', projectionOrtho],
             ['jacobianPinhole', jacobianPinhole],
             ['jacobianEquirect', jacobianEquirect],
-            // No coverage cap: the pair buffers are sized from the measured
-            // total, so the bbox is never truncated. The cap only has to be
-            // unreachable; a group's tile area is the largest bbox possible.
-            ['tileAabbPinhole', tileAabbPinhole(numTiles)],
-            ['tileAabbEquirect', tileAabbEquirect(numTiles)],
-            ['tileWalkPinhole', tileWalkPinhole],
-            ['tileWalkEquirect', tileWalkEquirect],
+            ['jacobianOrtho', jacobianOrtho],
             ['shBand1', shBand1],
             ['shBand2', shBand2],
             ['shBand3', shBand3],
@@ -327,19 +443,23 @@ class GpuSceneRasterizer {
         ]);
         const cdefines = new Map<string, string>();
         if (projection === 'equirect') cdefines.set('PROJECTION_EQUIRECT', '');
+        if (projection === 'ortho') cdefines.set('PROJECTION_ORTHO', '');
+        if (projection === 'equirect' || options.radialSort) cdefines.set('SORT_RADIAL', '');
         if (options.numSHBands >= 1) cdefines.set('SH_BAND_1', '');
         if (options.numSHBands >= 2) cdefines.set('SH_BAND_2', '');
         if (options.numSHBands >= 3) cdefines.set('SH_BAND_3', '');
         if (options.numSHBands >= 4) cdefines.set('SH_BAND_4', '');
         if (options.sizeClamp === false) cdefines.set('NO_SIZE_CLAMP', '');
         if (options.clampOpacity) cdefines.set('CLAMP_OPACITY', '');
-        if (options.aaCompensation) cdefines.set('AA_COMPENSATION', '');
 
         const U = SHADERSTAGE_COMPUTE;
         const ro = (name: string) => new BindStorageBufferFormat(name, U, true);
         const rw = (name: string) => new BindStorageBufferFormat(name, U);
-
-        const mk = (name: string, source: string, entries: BindStorageBufferFormat[]): Compute => {
+        const mkShader = (
+            name: string,
+            source: string,
+            entries: (BindStorageBufferFormat | BindTextureFormat)[]
+        ): Shader => {
             const bgFormat = new BindGroupFormat(device, [new BindUniformBufferFormat('uniforms', U), ...entries]);
             const shader = new Shader(device, {
                 name,
@@ -356,86 +476,180 @@ class GpuSceneRasterizer {
             });
             this.shaders.push(shader);
             this.bgFormats.push(bgFormat);
-            const compute = new Compute(device, shader, name);
-            this.computes.push(compute);
-            return compute;
+            return shader;
+        };
+        const mk = (name: string, source: string, entries: (BindStorageBufferFormat | BindTextureFormat)[]) => {
+            return this.createCompute(mkShader(name, source, entries), name);
         };
 
-        this.depthKeysCompute = mk('scene-depth-keys', depthKeysWgsl(), [
-            ro('position'),
+        // The input's code and bindings follow the shader's own: the layer
+        // input (the source layers the upload methods fill) unless the caller
+        // supplies resources of its own.
+        const layerInput = {
+            wgsl: (first: number) => layerInputWgsl(first, coeffs, !!options.aaCompensation),
+            bindings: (): GaussianInputBinding[] => [ro('position'), ro('geometric'), ro('color')]
+        };
+        const input = options.input ?? layerInput;
+        this.depthKeysShader = mkShader('scene-depth-keys', depthKeysWgsl(), [
             rw('sortKeys'),
-            rw('visibleCount')
+            rw('visibleCount'),
+            ro('position')
         ]);
-        this.projectCompute = mk('scene-project', projectWgsl(coeffs, options.antiAliasFilterSize ?? AA_FILTER_COV), [
-            ro('position'),
-            rw('projected'),
-            rw('coverage'),
-            ro('geometric'),
-            ro('color'),
-            ro('order')
+        this.projectShader = mkShader(
+            'scene-project',
+            quadProjectWgsl(input.wgsl(3), options.antiAliasFilterSize ?? AA_FILTER_COV),
+            [rw('cache'), rw('keys'), ...input.bindings()]
+        );
+        this.countCompute = mk('scene-count', quadCountWgsl(), [ro('keys'), rw('blockOffsets')]);
+        this.scanCompute = mk('scene-scan', quadScanWgsl(), [rw('blockOffsets'), rw('total')]);
+        this.compactCompute = mk('scene-compact', quadCompactWgsl(), [
+            ro('keys'),
+            ro('blockOffsets'),
+            rw('compactKeys'),
+            rw('compactIndices')
         ]);
-        this.scanBlocksCompute = mk('scene-scan-blocks', scanBlocksWgsl(), [
-            ro('coverage'),
-            rw('emitOffset'),
-            rw('blockSums')
+        // the args pass has its own small uniform block
+        this.argsFormat = new BindGroupFormat(device, [
+            new BindUniformBufferFormat('uniforms', U),
+            ro('survivors'),
+            rw('indirectDrawArgs'),
+            rw('indirectDispatchArgs')
         ]);
-        this.scanSumsCompute = mk('scene-scan-sums', scanSumsWgsl(), [rw('blockSums'), rw('totalPairs')]);
-        this.emitCompute = mk('scene-emit-pairs', tileBinEmitPairsWgsl(), [
-            ro('projected'),
-            ro('emitOffset'),
-            ro('coverage'),
-            rw('tileKeys'),
-            rw('splatValues'),
-            ro('blockPrefix')
-        ]);
-        this.initTileOffsetsCompute = mk('scene-init-tile-offsets', initTileOffsetsWgsl(), [
-            ro('totalPairs'),
-            rw('tileOffsets')
-        ]);
-        this.clearStateCompute = mk('scene-clear-state', clearStateWgsl(), [rw('runningState')]);
-        this.findBoundariesCompute = mk('scene-find-boundaries', findBoundariesWgsl(), [
-            ro('totalPairs'),
-            ro('sortedTileKeys'),
-            rw('tileOffsets')
-        ]);
-        this.rasterizeCompute = mk('scene-rasterize', rasterizeBinnedWgsl(), [
-            ro('projected'),
-            rw('runningState'),
-            ro('tileOffsets'),
-            ro('sortedSplatIndices')
-        ]);
-        this.finalizeCompute = mk('scene-finalize', finalizeWgsl(), [ro('runningState'), rw('output')]);
-        this.accumulateCompute = mk('scene-accumulate', accumulateWgsl(), [
-            ro('runningState'),
-            rw('accum'),
-            rw('output')
+        this.argsShader = new Shader(device, {
+            name: 'scene-args',
+            shaderLanguage: SHADERLANGUAGE_WGSL,
+            cshader: quadArgsWgsl(),
+            // @ts-ignore - compute-only shader definition fields are not in the public Shader types.
+            computeUniformBufferFormats: {
+                uniforms: new UniformBufferFormat(device, [
+                    new UniformFormat('drawSlot', UNIFORMTYPE_UINT),
+                    new UniformFormat('indexCount', UNIFORMTYPE_UINT),
+                    new UniformFormat('sortSlotBase', UNIFORMTYPE_UINT),
+                    new UniformFormat('copies', UNIFORMTYPE_UINT),
+                    new UniformFormat('sortInfo', UNIFORMTYPE_UVEC4)
+                ])
+            },
+            // @ts-ignore
+            computeBindGroupFormat: this.argsFormat
+        });
+        this.shaders.push(this.argsShader);
+        this.argsCompute = this.createCompute(this.argsShader, 'scene-args');
+        this.drawCommands = new DrawCommands(device);
+        // the per-pixel passes read the colour target the draw blends into
+        const colorTarget = () =>
+            new BindTextureFormat('quadColor', U, TEXTUREDIMENSION_2D, SAMPLETYPE_UNFILTERABLE_FLOAT, false);
+        this.finalizeCompute = mk('scene-finalize', finalizeWgsl(), [colorTarget(), rw('output')]);
+        this.accumulateCompute = mk('scene-accumulate', accumulateWgsl(), [colorTarget(), rw('accumA'), rw('accumB')]);
+        this.resolveCompute = mk('scene-resolve', resolveWgsl(), [ro('accumA'), ro('accumB'), rw('output')]);
+        this.errorCompute = mk('scene-error-estimate', errorEstimateWgsl(), [
+            ro('accumA'),
+            ro('accumB'),
+            rw('histogram')
         ]);
 
         const groupPixels = this.groupPixelW * this.groupPixelH;
         this.visibleCountBuffer = new StorageBuffer(device, 4, BUFFERUSAGE_COPY_SRC | BUFFERUSAGE_COPY_DST);
-        this.tileOffsetsBuffer = new StorageBuffer(device, (numTiles + 1) * 4, 0);
-        this.totalPairsBuffer = new StorageBuffer(device, 4, BUFFERUSAGE_COPY_SRC | BUFFERUSAGE_COPY_DST);
-        this.runningStateBuffer = new StorageBuffer(device, groupPixels * 16, BUFFERUSAGE_COPY_DST);
+        this.survivorsBuffer = new StorageBuffer(device, 4, 0);
         this.outputBuffer = new StorageBuffer(device, groupPixels * 4, BUFFERUSAGE_COPY_SRC);
-        this.accumulateCompute.setParameter('runningState', this.runningStateBuffer);
-        this.accumulateCompute.setParameter('output', this.outputBuffer);
-
-        this.depthKeysCompute.setParameter('visibleCount', this.visibleCountBuffer);
-        this.scanSumsCompute.setParameter('totalPairs', this.totalPairsBuffer);
-        this.initTileOffsetsCompute.setParameter('totalPairs', this.totalPairsBuffer);
-        this.initTileOffsetsCompute.setParameter('tileOffsets', this.tileOffsetsBuffer);
-        this.findBoundariesCompute.setParameter('totalPairs', this.totalPairsBuffer);
-        this.findBoundariesCompute.setParameter('tileOffsets', this.tileOffsetsBuffer);
-        this.clearStateCompute.setParameter('runningState', this.runningStateBuffer);
-        this.rasterizeCompute.setParameter('runningState', this.runningStateBuffer);
-        this.rasterizeCompute.setParameter('tileOffsets', this.tileOffsetsBuffer);
-        this.finalizeCompute.setParameter('runningState', this.runningStateBuffer);
+        this.histogramBuffer = new StorageBuffer(device, ERROR_BINS * 4, BUFFERUSAGE_COPY_SRC | BUFFERUSAGE_COPY_DST);
+        this.scanCompute.setParameter('total', this.survivorsBuffer);
+        this.argsCompute.setParameter('survivors', this.survivorsBuffer);
         this.finalizeCompute.setParameter('output', this.outputBuffer);
+        this.resolveCompute.setParameter('output', this.outputBuffer);
+        this.errorCompute.setParameter('histogram', this.histogramBuffer);
+
+        // The colour target: one group, f32 where the device can blend it.
+        const blendable = !!(device as { textureFloatBlendable?: boolean }).textureFloatBlendable;
+        this.colorFormat = blendable ? PIXELFORMAT_RGBA32F : PIXELFORMAT_RGBA16F;
+        this.colorTexture = new Texture(device, {
+            name: 'scene-color',
+            width: this.groupPixelW,
+            height: this.groupPixelH,
+            format: this.colorFormat,
+            mipmaps: false,
+            minFilter: FILTER_NEAREST,
+            magFilter: FILTER_NEAREST
+        });
+        this.renderTarget = new RenderTarget({ name: 'scene-target', colorBuffer: this.colorTexture, depth: false });
+        this.clearPass = new RenderPass(device);
+        this.clearPass.name = 'scene-clear';
+        this.clearPass.init(this.renderTarget);
+        this.clearPass.setClearColor(new Color(0, 0, 0, 1));
+        this.drawPass = new RenderPass(device);
+        this.drawPass.name = 'scene-draw';
+        this.drawPass.init(this.renderTarget);
+        this.finalizeCompute.setParameter('quadColor', this.colorTexture);
+        this.accumulateCompute.setParameter('quadColor', this.colorTexture);
+
+        // front to back in transmittance form, premultiplied source:
+        // rgb += src.rgb × T, T ×= 1 − src.a
+        this.blend = new BlendState(
+            true,
+            BLENDEQUATION_ADD,
+            BLENDMODE_DST_ALPHA,
+            BLENDMODE_ONE,
+            BLENDEQUATION_ADD,
+            BLENDMODE_ZERO,
+            BLENDMODE_ONE_MINUS_SRC_ALPHA
+        );
+
+        // The draw: raw WGSL, one bind group (constants, cache, order).
+        const VS = SHADERSTAGE_VERTEX;
+        this.drawFormat = new BindGroupFormat(device, [
+            new BindStorageBufferFormat('sceneDrawParams', VS | SHADERSTAGE_FRAGMENT, true),
+            new BindStorageBufferFormat('sceneDrawCache', VS, true),
+            new BindStorageBufferFormat('sceneDrawOrder', VS, true),
+            new BindStorageBufferFormat('sceneDrawCount', VS, true)
+        ]);
+        this.drawParams = new StorageBuffer(device, this.drawParamsData.byteLength, BUFFERUSAGE_COPY_DST);
+        this.drawBindGroup = new (device as RasterDevice).emptyBindGroup.constructor(device, this.drawFormat);
+        const drawSource = quadDrawWgsl(projection === 'equirect');
+        this.drawShader = new Shader(device, {
+            name: 'scene-draw',
+            shaderLanguage: SHADERLANGUAGE_WGSL,
+            vshader: drawSource,
+            fshader: drawSource,
+            attributes: { corner: SEMANTIC_POSITION }
+        });
+
+        // QUADS_PER_INSTANCE quads per instance: corner xy, quad index in z.
+        const vertexFormat = new VertexFormat(device, [
+            { semantic: SEMANTIC_POSITION, components: 3, type: TYPE_FLOAT32 }
+        ]);
+        const corners = new Float32Array(QUADS_PER_INSTANCE * 4 * 3);
+        const indices = new Uint16Array(QUADS_PER_INSTANCE * 6);
+        const unit = [-1, -1, 1, -1, 1, 1, -1, 1];
+        for (let q = 0; q < QUADS_PER_INSTANCE; q++) {
+            for (let v = 0; v < 4; v++) {
+                corners.set([unit[v * 2], unit[v * 2 + 1], q], (q * 4 + v) * 3);
+            }
+            indices.set(
+                [0, 1, 2, 0, 2, 3].map((x) => q * 4 + x),
+                q * 6
+            );
+        }
+        this.vertexBuffer = new VertexBuffer(device, vertexFormat, QUADS_PER_INSTANCE * 4, {
+            usage: BUFFER_STATIC,
+            data: corners.buffer
+        });
+        this.indexBuffer = new IndexBuffer(
+            device,
+            INDEXFORMAT_UINT16,
+            QUADS_PER_INSTANCE * 6,
+            BUFFER_STATIC,
+            indices.buffer
+        );
+    }
+
+    private createCompute(shader: Shader, name: string): Compute {
+        const compute = new Compute(this.device, shader, name);
+        this.computes.push(compute);
+        return compute;
     }
 
     /**
      * Hold the whole scene resident: upload the source's LOD 0 layers as
-     * stored and allocate the per-splat working buffers. The allocations run
+     * stored and allocate the per-gaussian buffers. The allocations run
      * inside an out-of-memory error scope; if the device refuses any of them,
      * everything is released and a {@link ResidentUploadError} is thrown so
      * the caller can fall back to a streamed tier.
@@ -444,6 +658,7 @@ class GpuSceneRasterizer {
      * @param pool - Pool for the chunk read buffers.
      */
     async uploadScene(source: ChunkSource, pool: ChunkDataPool): Promise<void> {
+        this.checkLayerInput();
         this.releaseScene();
         const device = this.device;
         const n = source.meta.lodCounts[0];
@@ -452,14 +667,13 @@ class GpuSceneRasterizer {
             this.positionBuffer = new StorageBuffer(device, Math.max(4, n * POSITION_F32 * 4), BUFFERUSAGE_COPY_DST);
             this.geometricBuffer = new StorageBuffer(device, Math.max(4, n * GEOMETRIC_F32 * 4), BUFFERUSAGE_COPY_DST);
             this.colorBuffer = new StorageBuffer(device, Math.max(4, n * cs), BUFFERUSAGE_COPY_DST);
-            this.allocateSort(n);
             this.allocateWorking(n);
         });
         this.numSplats = n;
         this.capacity = n;
         this.streamed = false;
 
-        await this.readChunks(source, pool, ['position', 'geometric', 'color'], (rowStart, count, data) => {
+        await readChunks(source, pool, ['position', 'geometric', 'color'], (rowStart, count, data) => {
             this.positionBuffer!.write(
                 rowStart * POSITION_F32 * 4,
                 new Float32Array(data.position!.data, 0, count * POSITION_F32),
@@ -480,8 +694,8 @@ class GpuSceneRasterizer {
             );
         });
 
-        this.depthKeysCompute.setParameter('position', this.positionBuffer);
-        this.bindWorking();
+        this.setProjectParts([{ count: n, bind: this.bindLayers(this.positionBuffer!) }]);
+        this.ready = true;
     }
 
     /**
@@ -495,6 +709,7 @@ class GpuSceneRasterizer {
      * @param rangeRows - Most gaussians per streamed range.
      */
     async uploadPositions(source: ChunkSource, pool: ChunkDataPool, rangeRows: number): Promise<void> {
+        this.checkLayerInput();
         this.releaseScene();
         const device = this.device;
         const n = source.meta.lodCounts[0];
@@ -504,7 +719,7 @@ class GpuSceneRasterizer {
                 Math.max(4, n * POSITION_F32 * 4),
                 BUFFERUSAGE_COPY_DST
             );
-            this.allocateSort(n);
+            this.allocateDepthSort(n);
             this.allocateRange(rangeRows, source.meta.shBands);
         });
         this.numSplats = n;
@@ -512,7 +727,7 @@ class GpuSceneRasterizer {
         this.streamed = true;
         this.orderReadback = new Uint32Array(n);
 
-        await this.readChunks(source, pool, ['position'], (rowStart, count, data) => {
+        await readChunks(source, pool, ['position'], (rowStart, count, data) => {
             this.scenePositionBuffer!.write(
                 rowStart * POSITION_F32 * 4,
                 new Float32Array(data.position!.data, 0, count * POSITION_F32),
@@ -521,8 +736,14 @@ class GpuSceneRasterizer {
             );
         });
 
-        this.depthKeysCompute.setParameter('position', this.scenePositionBuffer);
-        this.bindWorking();
+        // The depth keys read the scene's positions; the projection reads the range.
+        const keys = this.createCompute(this.depthKeysShader, 'scene-depth-keys');
+        keys.setParameter('position', this.scenePositionBuffer);
+        keys.setParameter('sortKeys', this.depthKeysBuffer);
+        keys.setParameter('visibleCount', this.visibleCountBuffer);
+        this.keyCompute = keys;
+        this.setProjectParts([{ count: rangeRows, bind: this.bindLayers(this.positionBuffer!) }]);
+        this.ready = true;
     }
 
     /**
@@ -534,53 +755,81 @@ class GpuSceneRasterizer {
      * @param numSHBands - The scene's SH bands, sizing the colour range buffer.
      */
     async prepareStreamed(numSplats: number, rangeRows: number, numSHBands: SHBands): Promise<void> {
+        this.checkLayerInput();
         this.releaseScene();
-        await this.guardAllocation(() => {
-            this.allocateRange(rangeRows, numSHBands);
-        });
+        await this.guardAllocation(() => this.allocateRange(rangeRows, numSHBands));
         this.numSplats = numSplats;
         this.capacity = rangeRows;
         this.streamed = true;
-        this.bindWorking();
+        this.setProjectParts([{ count: rangeRows, bind: this.bindLayers(this.positionBuffer!) }]);
+        this.ready = true;
     }
 
     /**
-     * Render one view, or the mean of several, from the resident scene. With
-     * more than one view each is one shutter sample of a motion-blurred
-     * frame: the samples accumulate on the GPU in float and the frame
-     * quantizes once.
+     * Render from caller-owned GPU resources: allocate the per-gaussian
+     * working buffers for the input's parts and bind each part's resources.
+     * Nothing is uploaded. The rasterizer must have been constructed with
+     * the input's code (`options.input`). Throws {@link ResidentUploadError}
+     * on out-of-memory.
      *
-     * @param views - One view, or the shutter samples of a frame.
-     * @returns RGBA bytes, `imageWidth × imageHeight × 4`.
+     * @param parts - The input's parts.
      */
-    render(views: SceneView[]): Promise<Uint8Array> {
-        if (!this.positionBuffer || this.streamed) {
-            throw new Error('GpuSceneRasterizer: uploadScene before render');
+    async useInput(parts: GaussianInputPart[]): Promise<void> {
+        if (!this.options.input) {
+            throw new Error('GpuSceneRasterizer: useInput needs options.input');
         }
-        this.checkViews(views);
-        return this.renderGroups(views, async (view, tilesX, tilesY) => {
-            this.depthSortPass();
-            await this.rasterRange(this.numSplats, tilesX, tilesY);
+        this.releaseScene();
+        const n = parts.reduce((sum, part) => sum + part.count, 0);
+        await this.guardAllocation(() => this.allocateWorking(n));
+        this.numSplats = n;
+        this.capacity = n;
+        this.streamed = false;
+        this.setProjectParts(parts);
+        this.ready = true;
+    }
+
+    /**
+     * Render one frame: one view, the mean of fixed views, or an adaptive
+     * set of samples (see {@link SamplePlan}). Resident or external scene.
+     *
+     * @param plan - The frame's samples.
+     * @param options - Abort and progress.
+     * @returns The frame's RGBA bytes, `imageWidth × imageHeight × 4`, and its sample count.
+     */
+    render(plan: SamplePlan, options?: RenderOptions): Promise<RenderedFrame> {
+        if (!this.ready || this.streamed) {
+            throw new Error('GpuSceneRasterizer: uploadScene or useInput before render');
+        }
+        return this.renderGroups(plan, options, async () => {
+            this.clearPass.render();
+            this.projectAndCompact(this.numSplats);
+            this.drawQuads(true);
         });
     }
 
     /**
-     * Render one view, or the mean of several, streaming the gaussians'
-     * records per pass. `ranges(view)` yields the view's visible gaussians
-     * front to back in ranges of at most the prepared row count; the next
-     * range is requested while the current one rasterizes. For a
-     * multi-group image the ranges are requested once per group.
+     * Render one frame streaming the gaussians' records per sample.
+     * `ranges(view)` yields the view's visible gaussians front to back in
+     * ranges of at most the prepared row count, each blended into the target
+     * after the last; the next range is requested while the current one
+     * draws. For a multi-group image the ranges are requested once per group
+     * and sample.
      *
-     * @param views - One view, or the shutter slices of a frame.
+     * @param plan - The frame's samples.
      * @param ranges - Produces a view's depth-sorted ranges.
-     * @returns RGBA bytes, `imageWidth × imageHeight × 4`.
+     * @param options - Abort and progress.
+     * @returns The frame's RGBA bytes, `imageWidth × imageHeight × 4`, and its sample count.
      */
-    renderStreamed(views: SceneView[], ranges: (view: SceneView) => AsyncIterable<StreamedRange>): Promise<Uint8Array> {
-        if (!this.positionBuffer || !this.streamed) {
+    renderStreamed(
+        plan: SamplePlan,
+        ranges: (view: SceneView) => AsyncIterable<StreamedRange>,
+        options?: RenderOptions
+    ): Promise<RenderedFrame> {
+        if (!this.ready || !this.streamed) {
             throw new Error('GpuSceneRasterizer: uploadPositions or prepareStreamed before renderStreamed');
         }
-        this.checkViews(views);
-        return this.renderGroups(views, async (view, tilesX, tilesY) => {
+        return this.renderGroups(plan, options, async (view) => {
+            this.clearPass.render();
             const it = ranges(view)[Symbol.asyncIterator]();
             let next = it.next();
             for (;;) {
@@ -588,16 +837,18 @@ class GpuSceneRasterizer {
                 if (done) break;
                 next = it.next();
                 this.uploadRange(range);
-                await this.rasterRange(range.count, tilesX, tilesY);
+                this.projectAndCompact(range.count);
+                // a range arrives in depth order, and compaction keeps it
+                this.drawQuads(false);
             }
         });
     }
 
     /**
      * Depth sort the scene for the view in the current uniforms and read the
-     * order back: `order[0..visible)` are the gaussians the project shader
-     * will accept, front to back. Streamed path with resident positions only;
-     * call from within a `renderStreamed` range producer.
+     * order back: `order[0..visible)` are the gaussians in front of the near
+     * plane, front to back. Streamed path with resident positions only; call
+     * from within a `renderStreamed` range producer.
      *
      * @returns The sorted order and the visible count.
      */
@@ -606,8 +857,13 @@ class GpuSceneRasterizer {
             throw new Error('GpuSceneRasterizer: sortedOrder needs uploadPositions');
         }
         if (this.numSplats === 0) return { order: this.orderReadback, visible: 0 };
-        this.depthSortPass();
-        const sorted = this.depthSort.sortedIndices!;
+        this.visibleCountBuffer.write(0, this.zero, 0, 1);
+        const keys = this.keyCompute!;
+        keys.setParameter('chunkSize', this.numSplats);
+        this.dispatch2D(keys, Math.ceil(this.numSplats / 64), 'scene-depth-keys');
+        // all 32 key bits (float order is exact), stable with the identity payload
+        const sorted = this.depthSort.sort(this.depthKeysBuffer!, this.numSplats, 32, undefined, true, true);
+        this.submit();
         const [order, visible] = await Promise.all([
             sorted.read(0, this.numSplats * 4, this.orderReadback, true) as Promise<Uint32Array>,
             this.visibleCountBuffer.read(0, 4, this.visibleReadback, true) as Promise<Uint32Array>
@@ -615,272 +871,136 @@ class GpuSceneRasterizer {
         return { order, visible: visible[0] };
     }
 
-    private checkViews(views: SceneView[]): void {
-        if (views.length === 0) {
-            throw new Error('GpuSceneRasterizer: render needs at least one view');
+    private checkLayerInput(): void {
+        if (this.options.input) {
+            throw new Error('GpuSceneRasterizer: constructed for an external input; use useInput');
         }
     }
 
     /**
-     * The group loop shared by both paths: per group, per slice, set the
-     * uniforms, clear the running state, let `slice` rasterize the scene into
-     * it, then finalize (one slice) or accumulate (several); read the group
-     * back after its last slice. Slices run inside groups so the accumulator
-     * stays group-sized.
+     * Binds the layer input's three buffers: `position` as given, the other
+     * layers from the current layer buffers (the range buffers when
+     * streaming).
      *
-     * @param views - The slices.
-     * @param slice - Rasterizes one slice into the running state.
-     * @returns RGBA bytes of the whole image.
+     * @param position - The buffer bound as the position layer.
+     * @returns The bind function of the part.
      */
-    private async renderGroups(
-        views: SceneView[],
-        slice: (view: SceneView, tilesX: number, tilesY: number) => Promise<void>
-    ): Promise<Uint8Array> {
-        const o = this.options;
-        const { imageWidth: width, imageHeight: height } = o;
-        const imageTilesX = Math.ceil(width / TILE_SIZE);
-        const imageTilesY = Math.ceil(height / TILE_SIZE);
-        const numGroupsX = Math.ceil(imageTilesX / o.groupTilesX);
-        const numGroupsY = Math.ceil(imageTilesY / o.groupTilesY);
-        const image = new Uint8Array(width * height * 4);
-        if (views.length > 1 && !this.accumBuffer) {
-            // The accumulator is group-sized; allocate it on the first multi-view frame.
-            this.accumBuffer = new StorageBuffer(this.device, this.groupPixelW * this.groupPixelH * 16, 0);
-            this.accumulateCompute.setParameter('accum', this.accumBuffer);
-        }
-        const pack = views.length > 1 ? this.accumulateCompute : this.finalizeCompute;
-        const packName = views.length > 1 ? 'scene-accumulate' : 'scene-finalize';
-
-        for (let gy = 0; gy < numGroupsY; gy++) {
-            for (let gx = 0; gx < numGroupsX; gx++) {
-                const tilesX = Math.min(o.groupTilesX, imageTilesX - gx * o.groupTilesX);
-                const tilesY = Math.min(o.groupTilesY, imageTilesY - gy * o.groupTilesY);
-
-                for (let s = 0; s < views.length; s++) {
-                    this.setUniforms(views[s], gx, gy, tilesX, tilesY, s, views.length);
-                    // Clear running state: colour 0, transmittance 1. Four pixels per thread.
-                    const groupPixels = tilesX * tilesY * TILE_SIZE * TILE_SIZE;
-                    this.clearStateCompute.setupDispatch(Math.ceil(groupPixels / (4 * 256)), 1, 1);
-                    this.device.computeDispatch([this.clearStateCompute], 'scene-clear-state');
-                    await slice(views[s], tilesX, tilesY);
-                    pack.setupDispatch(tilesX, tilesY, 1);
-                    this.device.computeDispatch([pack], packName);
-                    this.submit();
-                }
-                const bytes = (await this.outputBuffer.read(
-                    0,
-                    tilesX * TILE_SIZE * tilesY * TILE_SIZE * 4,
-                    null,
-                    true
-                )) as Uint8Array;
-
-                const originX = gx * this.groupPixelW;
-                const originY = gy * this.groupPixelH;
-                const groupW = tilesX * TILE_SIZE;
-                const copyW = Math.min(groupW, width - originX);
-                const copyH = Math.min(tilesY * TILE_SIZE, height - originY);
-                for (let row = 0; row < copyH; row++) {
-                    const src = row * groupW * 4;
-                    image.set(bytes.subarray(src, src + copyW * 4), ((originY + row) * width + originX) * 4);
-                }
-            }
-        }
-        return image;
+    private bindLayers(position: StorageBuffer): (compute: Compute) => void {
+        return (compute: Compute) => {
+            compute.setParameter('position', position);
+            compute.setParameter('geometric', this.geometricBuffer);
+            compute.setParameter('color', this.colorBuffer);
+        };
     }
 
     /**
-     * Depth sort for the view in the current uniforms: key every gaussian,
-     * sort all 32 key bits (float order is exact) and, when resident, bind
-     * the sorter's index buffer as the order the project shader gathers in.
-     * Skips writing sorted keys and borrows the keys buffer as scratch; both
-     * are rewritten per pass.
-     */
-    private depthSortPass(): void {
-        if (this.numSplats === 0) return;
-        this.visibleCountBuffer.write(0, this.zero, 0, 1);
-        this.dispatch2D(this.depthKeysCompute, Math.ceil(this.numSplats / 64), 'scene-depth-keys');
-        this.depthSort.sort(this.depthKeysBuffer!, this.numSplats, 32, undefined, true, true);
-        const order = this.depthSort.sortedIndices;
-        if (!order) {
-            throw new Error('ComputeRadixSort returned a null index buffer after sort()');
-        }
-        if (!this.streamed) this.projectCompute.setParameter('order', order);
-        this.submit();
-    }
-
-    /**
-     * Rasterize `count` gaussians (the scene when resident, one range when
-     * streamed) from the bound layer buffers into the active group's running
-     * state: project, scan the coverage, then emit, sort and rasterize every
-     * cut of the range that fits the pair budget.
+     * Replace the input parts: a project compute per part, bound to the
+     * part's resources and the per-gaussian buffers.
      *
-     * @param count - Gaussians to project.
-     * @param tilesX - Active group width in tiles.
-     * @param tilesY - Active group height in tiles.
+     * @param parts - The parts, in global index order.
      */
-    private async rasterRange(count: number, tilesX: number, tilesY: number): Promise<void> {
-        if (count === 0) return;
+    private setProjectParts(parts: GaussianInputPart[]): void {
+        this.destroyParts(this.projectParts);
+        let base = 0;
+        parts.forEach((part, p) => {
+            const compute = this.createCompute(this.projectShader, `scene-project-${p}`);
+            part.bind(compute);
+            compute.setParameter('cache', this.cacheBuffer);
+            compute.setParameter('keys', this.keysBuffer);
+            this.projectParts.push({ count: part.count, base, compute });
+            base += part.count;
+        });
+    }
+
+    /**
+     * Per-row buffers for `rows` gaussians: cache records, depth keys and the
+     * compaction's packed keys and indices; the survivor sort is sized to match.
+     *
+     * @param rows - Rows the buffers hold.
+     */
+    private allocateWorking(rows: number): void {
         const device = this.device;
-        // Rows to project and scan: the range, not the scene.
-        for (const c of [this.projectCompute, this.scanBlocksCompute, this.scanSumsCompute]) {
-            c.setParameter('chunkSize', count);
-        }
+        const bytes = Math.max(4, rows * 4);
+        this.cacheBuffer = new StorageBuffer(device, Math.max(4, rows * QUAD_CACHE_WORDS * 4), 0);
+        this.keysBuffer = new StorageBuffer(device, bytes, 0);
+        // the sort borrows the packed keys as one of its ping-pong buffers
+        this.compactKeysBuffer = new StorageBuffer(device, bytes, BUFFERUSAGE_COPY_SRC | BUFFERUSAGE_COPY_DST);
+        this.compactIndicesBuffer = new StorageBuffer(device, bytes, 0);
+        this.blockOffsetsBuffer = new StorageBuffer(device, Math.max(4, Math.ceil(rows / COMPACT_BLOCK) * 4), 0);
+        this.sorter.capacity = Math.max(1, rows);
+        this.reserveSorter(Math.max(1, rows));
+        this.countCompute.setParameter('keys', this.keysBuffer);
+        this.countCompute.setParameter('blockOffsets', this.blockOffsetsBuffer);
+        this.scanCompute.setParameter('blockOffsets', this.blockOffsetsBuffer);
+        this.compactCompute.setParameter('keys', this.keysBuffer);
+        this.compactCompute.setParameter('blockOffsets', this.blockOffsetsBuffer);
+        this.compactCompute.setParameter('compactKeys', this.compactKeysBuffer);
+        this.compactCompute.setParameter('compactIndices', this.compactIndicesBuffer);
+    }
 
-        // Project every gaussian against this group (those behind the near
-        // plane come out invalid, with no coverage), then scan the tile
-        // coverage: block-local offsets plus block totals, then the block
-        // totals into exclusive prefixes and a grand total.
-        this.dispatch2D(this.projectCompute, Math.ceil(count / 64), 'scene-project');
-        const numBlocks = Math.ceil(count / SCAN_BLOCK);
-        this.dispatch2D(this.scanBlocksCompute, numBlocks, 'scene-scan-blocks');
-        this.scanSumsCompute.setupDispatch(1, 1, 1);
-        device.computeDispatch([this.scanSumsCompute], 'scene-scan-sums');
-        this.submit();
-
-        const [prefix, total] = await Promise.all([
-            this.blockSumsBuffer!.read(0, numBlocks * 4, this.blockPrefix, true) as Promise<Uint32Array>,
-            this.totalPairsBuffer.read(0, 4, this.totalReadback, true) as Promise<Uint32Array>
-        ]);
-        // True pairs before each block (`before[numBlocks]` is the total):
-        // the GPU scan is u32 and wraps past 2³² pairs in a pass.
-        const before = this.blockBefore;
-        unwrapPrefixes(prefix, numBlocks, total[0], before);
-
-        // Cut the depth-sorted list into ranges at scan-block boundaries so
-        // each sort stays within the pair cap; a block that exceeds it on
-        // its own is cut inside, from its per-splat offsets.
-        let startBlock = 0;
-        while (startBlock < numBlocks) {
-            const rangeBase = before[startBlock];
-            let endBlock = startBlock + 1;
-            if (before[endBlock] - rangeBase > this.pairCap) {
-                await this.rasterBlock(startBlock, count, rangeBase, before[endBlock], tilesX, tilesY);
-            } else {
-                while (endBlock < numBlocks && before[endBlock + 1] - rangeBase <= this.pairCap) {
-                    endBlock++;
-                }
-                const rangePairs = before[endBlock] - rangeBase;
-                if (rangePairs > 0) {
-                    const splatStart = startBlock * SCAN_BLOCK;
-                    const splatCount = Math.min(count, endBlock * SCAN_BLOCK) - splatStart;
-                    this.rasterizeCut(splatStart, splatCount, rangeBase, rangePairs, tilesX, tilesY);
-                }
+    /**
+     * Allocates the survivor sorter's buffers now, inside the caller's error
+     * scope, rather than on its first sort (which would put an allocation
+     * failure outside the out-of-memory fallback). The sorter is indirect, so
+     * a throwaway sort would need indirect dispatch slots; instead this runs
+     * the two allocation steps the engine's sorters take before dispatching
+     * (private engine API, as elsewhere here), with drawQuads's arguments:
+     * 32 bits, initial values, last pass skipped, destructive keys. The first
+     * real sort then finds its buffers in place.
+     *
+     * @param rows - Most survivors a sort takes.
+     */
+    private reserveSorter(rows: number): void {
+        const impl = (
+            this.sorter as unknown as {
+                _impl: {
+                    _setDestructiveKeys(destructive: boolean): void;
+                    _allocateBuffers(count: number, numBits: number, initialValues: boolean, skipLast: boolean): void;
+                };
             }
-            startBlock = endBlock;
+        )._impl;
+        impl._setDestructiveKeys(true);
+        impl._allocateBuffers(rows, 32, true, true);
+    }
+
+    /**
+     * Keys buffer for `n` gaussians and the depth sorter's ping-pong buffers:
+     * the sorter allocates on its first sort, so run one on the still-empty
+     * keys here, inside the caller's error scope.
+     *
+     * @param n - Gaussians in the scene.
+     */
+    private allocateDepthSort(n: number): void {
+        // The depth sort borrows this as one of its ping-pong buffers
+        // (destructive keys), so it needs the sorter's copy usages.
+        this.depthKeysBuffer = new StorageBuffer(
+            this.device,
+            Math.max(4, n * 4),
+            BUFFERUSAGE_COPY_SRC | BUFFERUSAGE_COPY_DST
+        );
+        if (n > 0) {
+            this.depthSort.sort(this.depthKeysBuffer, n, 32, undefined, true, true);
+            this.submit();
         }
     }
 
     /**
-     * Rasterize one scan block whose pairs exceed the cap: read back its
-     * block-local per-splat offsets and cut it into ranges within the cap.
-     * One splat's pairs are at most the group's tiles, which always fit.
+     * Range buffers for the streamed path: the three layers and the per-row
+     * buffers for `rangeRows` gaussians.
      *
-     * @param block - The scan block.
-     * @param count - Gaussians in the range being rasterized.
-     * @param blockBase - Pairs before the block.
-     * @param blockEnd - Pairs before the next block.
-     * @param tilesX - Active group width in tiles.
-     * @param tilesY - Active group height in tiles.
+     * @param rangeRows - Most gaussians per range.
+     * @param numSHBands - Sizes the colour buffer.
      */
-    private async rasterBlock(
-        block: number,
-        count: number,
-        blockBase: number,
-        blockEnd: number,
-        tilesX: number,
-        tilesY: number
-    ): Promise<void> {
-        const splatStart = block * SCAN_BLOCK;
-        const splatCount = Math.min(count, splatStart + SCAN_BLOCK) - splatStart;
-        const offsets = (await this.emitOffsetBuffer!.read(
-            splatStart * 4,
-            splatCount * 4,
-            this.blockOffsets,
-            true
-        )) as Uint32Array;
-        // Block-local pairs before a splat; past the last splat, the block's total.
-        const localBefore = (j: number): number => (j < splatCount ? offsets[j] : blockEnd - blockBase);
-        let start = 0;
-        while (start < splatCount) {
-            const base = localBefore(start);
-            let end = start + 1;
-            while (end < splatCount && localBefore(end + 1) - base <= this.pairCap) {
-                end++;
-            }
-            const pairs = localBefore(end) - base;
-            if (pairs > 0) {
-                this.rasterizeCut(splatStart + start, end - start, blockBase + base, pairs, tilesX, tilesY);
-            }
-            start = end;
-        }
-    }
-
-    /**
-     * Emit, sort, bin and rasterize the pairs of one cut of the sorted list.
-     *
-     * @param splatStart - First splat of the cut (index into the sorted order).
-     * @param splatCount - Splats in the cut.
-     * @param rangeBase - Pair slot of the cut's first pair in the scan's numbering.
-     * @param rangePairs - Pairs in the cut.
-     * @param tilesX - Active group width in tiles.
-     * @param tilesY - Active group height in tiles.
-     */
-    private rasterizeCut(
-        splatStart: number,
-        splatCount: number,
-        rangeBase: number,
-        rangePairs: number,
-        tilesX: number,
-        tilesY: number
-    ): void {
+    private allocateRange(rangeRows: number, numSHBands: SHBands): void {
         const device = this.device;
-        this.ensurePairCapacity(rangePairs);
-
-        // The cut's pair count drives the sentinel and the boundary pass.
-        // queue writes land before the commands recorded after them.
-        this.totalReadback[0] = rangePairs;
-        this.totalPairsBuffer.write(0, this.totalReadback, 0, 1);
-
-        const emit = this.emitCompute;
-        emit.setParameter('tileKeys', this.tileKeysBuffer!);
-        emit.setParameter('splatValues', this.splatValuesBuffer!);
-        emit.setParameter('chunkSize', splatCount);
-        emit.setParameter('rangeStart', splatStart);
-        // The shader subtracts the base from the u32 block prefixes, so the
-        // true base modulo 2³² gives the right slots for any cut under 2³² pairs.
-        emit.setParameter('emitBase', rangeBase % 2 ** 32);
-        this.dispatch2D(emit, Math.ceil(splatCount / 64), 'scene-emit-pairs');
-
-        // Stable sort by tile keeps each tile's pairs in emission (depth) order.
-        // The sort grows buffers only when its workgroup count grows.
-        // Reserve whole workgroups using the active sorter's granularity.
-        const sortBlock = this.radixSort.prepareIndirect()[1];
-        this.radixSort.capacity = Math.max(this.radixSort.capacity, Math.ceil(rangePairs / sortBlock) * sortBlock);
-        this.radixSort.sort(this.tileKeysBuffer!, rangePairs, this.sortKeyBits, this.splatValuesBuffer!);
-        const sortedKeys = this.radixSort.sortedKeys;
-        const sortedValues = this.radixSort.sortedIndices;
-        if (!sortedKeys || !sortedValues) {
-            throw new Error('ComputeRadixSort returned null buffers after sort()');
-        }
-
-        const numTiles = this.options.groupTilesX * this.options.groupTilesY;
-        this.initTileOffsetsCompute.setupDispatch(Math.ceil((numTiles + 1) / 64), 1, 1);
-        device.computeDispatch([this.initTileOffsetsCompute], 'scene-init-tile-offsets');
-
-        this.findBoundariesCompute.setParameter('sortedTileKeys', sortedKeys);
-        this.dispatch2D(this.findBoundariesCompute, Math.ceil(rangePairs / 64), 'scene-find-boundaries');
-
-        this.rasterizeCompute.setParameter('sortedSplatIndices', sortedValues);
-        this.rasterizeCompute.setupDispatch(tilesX, tilesY, 1);
-        device.computeDispatch([this.rasterizeCompute], 'scene-rasterize');
-
-        // Capture this cut's uniforms before the next cut overwrites them.
-        this.submit();
+        this.positionBuffer = new StorageBuffer(device, rangeRows * POSITION_F32 * 4, BUFFERUSAGE_COPY_DST);
+        this.geometricBuffer = new StorageBuffer(device, rangeRows * GEOMETRIC_F32 * 4, BUFFERUSAGE_COPY_DST);
+        this.colorBuffer = new StorageBuffer(device, rangeRows * colorStride(numSHBands), BUFFERUSAGE_COPY_DST);
+        this.allocateWorking(rangeRows);
     }
 
     /**
-     * Upload one streamed range into the range buffers and release its
-     * chunk buffers (the queue copies on write).
+     * Upload one streamed range into the range buffers.
      *
      * @param range - The range.
      */
@@ -903,36 +1023,398 @@ class GpuSceneRasterizer {
     }
 
     /**
-     * Read the source's LOD 0 chunk by chunk and hand each to `sink` with its
-     * row offset. Buffers are released after the sink returns.
+     * The group loop: per group, render the plan's samples into the running
+     * state one after another, then finalize (one view) or accumulate them
+     * and pack the mean; read the group back. Samples run inside groups so
+     * the accumulators stay group-sized.
      *
-     * @param source - The scene.
-     * @param pool - Pool for the read buffers.
-     * @param layers - Layers to read.
-     * @param sink - Consumes one chunk.
+     * @param plan - The frame's samples.
+     * @param options - The abort signal, checked before every sample, and the progress callback.
+     * @param slice - Draws one view into the colour target, in the current uniforms.
+     * @returns The frame.
      */
-    private async readChunks(
-        source: ChunkSource,
-        pool: ChunkDataPool,
-        layers: SceneLayer[],
-        sink: (rowStart: number, count: number, data: Partial<Record<SceneLayer, ChunkData>>) => void
-    ): Promise<void> {
-        const { meta } = source;
-        const n = meta.lodCounts[0];
-        const chunkSize = meta.chunkSize;
-        const numChunks = meta.numChunks[0] ?? 0;
-        for (let k = 0; k < numChunks; k++) {
-            const count = Math.min(chunkSize, n - k * chunkSize);
-            const data: Partial<Record<SceneLayer, ChunkData>> = {};
-            const request: ReadRequest = { chunkIndex: k, lod: 0, ...data };
-            for (const layer of layers) {
-                const cd = pool.acquire(layer, meta.layouts[layer]!, count);
-                data[layer] = cd;
-                (request as Record<string, unknown>)[layer] = cd;
+    private async renderGroups(
+        plan: SamplePlan,
+        options: RenderOptions | undefined,
+        slice: (view: SceneView) => Promise<void>
+    ): Promise<RenderedFrame> {
+        const signal = options?.signal;
+        const onProgress = options?.onProgress;
+        const progressInterval = options?.progressInterval ?? 250;
+        // Progress is paced by samples, not by the clock: recording runs far
+        // ahead of the GPU, so a clock read after a submit says little. Each
+        // progress readback waits for the GPU, which measures its sample rate;
+        // the next progress comes that many samples later, so the queue never
+        // holds much more than an interval of work (which also keeps an abort
+        // prompt). The first comes after the first sample. Without a progress
+        // callback the same checkpoints only wait for the GPU, which lets
+        // timers and events (and so an abort) run between samples.
+        let progressAt = 1;
+        let lastProgressTime = 0;
+        let lastProgressSamples = 0;
+        const o = this.options;
+        const { imageWidth: width, imageHeight: height } = o;
+        const imageTilesX = Math.ceil(width / TILE_SIZE);
+        const imageTilesY = Math.ceil(height / TILE_SIZE);
+        const numGroupsX = Math.ceil(imageTilesX / o.groupTilesX);
+        const numGroupsY = Math.ceil(imageTilesY / o.groupTilesY);
+        const image = new Uint8Array(width * height * 4);
+        const fixed = 'views' in plan;
+        if (fixed && plan.views.length === 0) {
+            throw new Error('GpuSceneRasterizer: render needs at least one view');
+        }
+        const single = fixed && plan.views.length === 1;
+        if (!single && !this.accumABuffer) {
+            // The accumulators are group-sized; allocate them on the first multi-sample frame.
+            const bytes = this.groupPixelW * this.groupPixelH * 16;
+            this.accumABuffer = new StorageBuffer(this.device, bytes, 0);
+            this.accumBBuffer = new StorageBuffer(this.device, bytes, 0);
+            for (const c of [this.accumulateCompute, this.resolveCompute, this.errorCompute]) {
+                c.setParameter('accumA', this.accumABuffer);
+                c.setParameter('accumB', this.accumBBuffer);
             }
-            await source.read(request);
-            sink(k * chunkSize, count, data);
-            for (const layer of layers) data[layer]!.release();
+        }
+
+        let samples = 0;
+        let progress = 0;
+        const numGroups = numGroupsX * numGroupsY;
+        for (let gy = 0; gy < numGroupsY; gy++) {
+            for (let gx = 0; gx < numGroupsX; gx++) {
+                const groupIndex = gy * numGroupsX + gx;
+                // the adaptive frame's first and latest error estimates
+                let firstError = 0;
+                let lastError = 0;
+                const tilesX = Math.min(o.groupTilesX, imageTilesX - gx * o.groupTilesX);
+                const tilesY = Math.min(o.groupTilesY, imageTilesY - gy * o.groupTilesY);
+                const counts: [number, number] = [0, 0];
+                progressAt = 1;
+                lastProgressSamples = 0;
+
+                // Draw one view into the colour target.
+                const draw = async (view: SceneView, target: number) => {
+                    signal?.throwIfAborted();
+                    this.setUniforms(view, gx, gy, tilesX, tilesY, counts, target);
+                    await slice(view);
+                };
+                // Pack the group (the colour target, or the accumulators' mean)
+                // to RGBA8 and copy it into the image.
+                const packGroup = async (pack: Compute) => {
+                    pack.setParameter('countA', counts[0]);
+                    pack.setParameter('countB', counts[1]);
+                    pack.setupDispatch(tilesX, tilesY, 1);
+                    this.device.computeDispatch(
+                        [pack],
+                        pack === this.finalizeCompute ? 'scene-finalize' : 'scene-resolve'
+                    );
+                    this.submit();
+                    const bytes = (await this.outputBuffer.read(
+                        0,
+                        tilesX * TILE_SIZE * tilesY * TILE_SIZE * 4,
+                        null,
+                        true
+                    )) as Uint8Array;
+                    const originX = gx * this.groupPixelW;
+                    const originY = gy * this.groupPixelH;
+                    const groupW = tilesX * TILE_SIZE;
+                    const copyW = Math.min(groupW, width - originX);
+                    const copyH = Math.min(tilesY * TILE_SIZE, height - originY);
+                    for (let row = 0; row < copyH; row++) {
+                        const src = row * groupW * 4;
+                        image.set(bytes.subarray(src, src + copyW * 4), ((originY + row) * width + originX) * 4);
+                    }
+                };
+                // Draw one sample and add it to accumulator `target`; at each
+                // checkpoint wait for the GPU, handing the mean so far to
+                // onProgress if there is one.
+                const sample = async (view: SceneView, target: number) => {
+                    await draw(view, target);
+                    this.accumulateCompute.setupDispatch(tilesX, tilesY, 1);
+                    this.device.computeDispatch([this.accumulateCompute], 'scene-accumulate');
+                    this.submit();
+                    counts[target]++;
+                    const taken = counts[0] + counts[1];
+                    if (taken >= progressAt) {
+                        if (onProgress) {
+                            await packGroup(this.resolveCompute);
+                        } else {
+                            await this.workDone();
+                        }
+                        const now = performance.now();
+                        const rate =
+                            lastProgressSamples > 0 && taken > lastProgressSamples
+                                ? (taken - lastProgressSamples) / Math.max(1, now - lastProgressTime)
+                                : 0;
+                        lastProgressTime = now;
+                        lastProgressSamples = taken;
+                        progressAt = taken + Math.max(1, Math.round(rate * progressInterval));
+                        signal?.throwIfAborted();
+                        if (!onProgress) return;
+                        let groupProgress: number;
+                        if (fixed) {
+                            groupProgress = taken / plan.views.length;
+                        } else {
+                            groupProgress = taken / plan.maxSamples;
+                            if (firstError > 0 && firstError < Infinity) {
+                                const span = Math.log(firstError / Math.min(firstError, plan.error));
+                                const fallen = Math.log(firstError / Math.max(lastError, 1e-9));
+                                groupProgress = Math.max(groupProgress, span > 0 ? fallen / span : 1);
+                            }
+                        }
+                        progress = Math.max(progress, (groupIndex + Math.min(1, groupProgress)) / numGroups);
+                        onProgress({ pixels: image, samples: Math.max(samples, taken), progress });
+                    }
+                };
+
+                let pack = this.resolveCompute;
+                if (single) {
+                    await draw(plan.views[0], 0);
+                    pack = this.finalizeCompute;
+                    counts[0] = 1;
+                } else if (fixed) {
+                    for (const view of plan.views) await sample(view, 0);
+                } else {
+                    for (let n = 0; n < plan.maxSamples;) {
+                        const stream = n & 1;
+                        await sample(plan.view(stream, n >> 1), stream);
+                        n++;
+                        if (n < plan.maxSamples && isCheckpoint(n)) {
+                            lastError = await this.estimateError(counts, tilesX, tilesY);
+                            // progress counts from the first estimate inside the histogram's range
+                            if (firstError === 0 || firstError === Infinity) firstError = lastError;
+                            if (lastError <= plan.error) break;
+                        }
+                    }
+                }
+                await packGroup(pack);
+                signal?.throwIfAborted();
+                samples = Math.max(samples, counts[0] + counts[1]);
+            }
+        }
+        return { pixels: image, samples };
+    }
+
+    /**
+     * Project `rows` gaussians for the view and group in the current uniforms
+     * (every input part, or the current streamed range) and pack the
+     * survivors' keys and indices in index order; their count stays on the GPU.
+     *
+     * @param rows - Rows to project and pack.
+     */
+    private projectAndCompact(rows: number): void {
+        for (const part of this.projectParts) {
+            const count = this.streamed ? rows : part.count;
+            if (count === 0) continue;
+            part.compute.setParameter('chunkSize', count);
+            part.compute.setParameter('partBase', part.base);
+            this.dispatch2D(part.compute, Math.ceil(count / 64), 'scene-project');
+        }
+        const blocks = Math.ceil(rows / COMPACT_BLOCK);
+        for (const c of [this.countCompute, this.scanCompute, this.compactCompute]) {
+            c.setParameter('numSplats', rows);
+        }
+        this.dispatch2D(this.countCompute, blocks, 'scene-count');
+        this.scanCompute.setupDispatch(1, 1, 1);
+        this.device.computeDispatch([this.scanCompute], 'scene-scan');
+        this.dispatch2D(this.compactCompute, blocks, 'scene-compact');
+    }
+
+    /**
+     * Blend the quads of the last compaction's survivors into the colour
+     * target, front to back, and submit. Their count drives the draw (and
+     * the sort) on the GPU: the args pass writes the indirect arguments into
+     * slots claimed from the device, which are handed back once the pass is
+     * submitted, since the slots only recycle at frame end and the command
+     * line has no frames (the editor renders between its frames, where none
+     * are claimed).
+     *
+     * @param sort - Sort the survivors by depth; a streamed range arrives sorted.
+     */
+    private drawQuads(sort: boolean): void {
+        const device = this.device as RasterDevice;
+        const drawStart = device._indirectDrawNextIndex;
+        const dispatchStart = device._indirectDispatchNextIndex;
+
+        const sortInfo = this.sorter.prepareIndirect();
+        const drawSlot = device.getIndirectDrawSlot(1);
+        const sortSlotBase = sort ? device.getIndirectDispatchSlot(sortInfo[0]) : 0;
+        const args = this.argsCompute;
+        args.setParameter('indirectDrawArgs', device.indirectDrawBuffer);
+        args.setParameter('indirectDispatchArgs', device.indirectDispatchBuffer);
+        args.setParameter('drawSlot', drawSlot);
+        args.setParameter('indexCount', QUADS_PER_INSTANCE * 6);
+        args.setParameter('sortSlotBase', sortSlotBase);
+        args.setParameter('copies', this.options.projection === 'equirect' ? 3 : 1);
+        // sorter-owned Uint32Array uploaded as a vec4u; no sort slots when the range arrives sorted
+        args.setParameter('sortInfo', (sort ? sortInfo : new Uint32Array(4)) as unknown as Float32Array);
+        args.setupDispatch(1, 1, 1);
+        device.computeDispatch([args], 'scene-args');
+
+        // stable: depth ties keep index order; the sorted payload is the gaussians' indices
+        const order = sort
+            ? this.sorter.sortIndirect(
+                  this.compactKeysBuffer!,
+                  this.capacity,
+                  32,
+                  sortSlotBase,
+                  this.survivorsBuffer,
+                  this.compactIndicesBuffer!,
+                  true,
+                  true
+              )
+            : this.compactIndicesBuffer!;
+
+        const params = this.drawParamsData;
+        new Float32Array(params, 0, 6).set([
+            this.options.imageWidth,
+            this.groupOriginX,
+            this.groupOriginY,
+            this.groupPixelW,
+            this.groupPixelH,
+            this.minAlpha
+        ]);
+        this.drawParams.write(0, new Uint32Array(params), 0, params.byteLength / 4);
+        const scope = device.scope;
+        scope.resolve('sceneDrawParams').setValue(this.drawParams);
+        scope.resolve('sceneDrawCache').setValue(this.cacheBuffer);
+        scope.resolve('sceneDrawOrder').setValue(order);
+        scope.resolve('sceneDrawCount').setValue(this.survivorsBuffer);
+        this.drawBindGroup.update();
+
+        const commands = this.drawCommands as DrawCommands & { slotIndex: number };
+        commands.slotIndex = drawSlot;
+        this.drawPass.execute = () => {
+            device.setBlendState(this.blend);
+            device.setDepthState(DepthState.NODEPTH);
+            device.setCullMode(CULLFACE_NONE);
+            device.setVertexBuffer(this.vertexBuffer);
+            device.setShader(this.drawShader);
+            device.setBindGroup(0, this.drawBindGroup);
+            device.setBindGroup(1, device.emptyBindGroup);
+            device.setBindGroup(2, device.emptyBindGroup);
+            device.setBindGroup(3, device.emptyBindGroup);
+            device.draw(
+                { type: PRIMITIVE_TRIANGLES, base: 0, count: QUADS_PER_INSTANCE * 6, indexed: true },
+                this.indexBuffer,
+                undefined,
+                commands
+            );
+        };
+        this.drawPass.render();
+        // submit before the slots are handed back and before the next pass's
+        // constants (queue writes) land
+        this.submit();
+        device._indirectDrawNextIndex = drawStart;
+        device._indirectDispatchNextIndex = dispatchStart;
+    }
+
+    /**
+     * The 99th-percentile pixel error of the active group's adaptive frame,
+     * estimated from the disagreement of its two sample streams.
+     *
+     * @param counts - Samples in accumulators A and B.
+     * @param tilesX - Active group width in tiles.
+     * @param tilesY - Active group height in tiles.
+     * @returns The error, in 8-bit output levels.
+     */
+    private async estimateError(counts: [number, number], tilesX: number, tilesY: number): Promise<number> {
+        this.histogramBuffer.write(0, this.histogramZeros, 0, ERROR_BINS);
+        const c = this.errorCompute;
+        c.setParameter('countA', counts[0]);
+        c.setParameter('countB', counts[1]);
+        c.setupDispatch(tilesX, tilesY, 1);
+        this.device.computeDispatch([c], 'scene-error-estimate');
+        this.submit();
+        const histogram = (await this.histogramBuffer.read(
+            0,
+            ERROR_BINS * 4,
+            this.histogramReadback,
+            true
+        )) as Uint32Array;
+        return histogramP99(histogram);
+    }
+
+    private dispatch2D(compute: Compute, workgroups: number, name: string): void {
+        Compute.calcDispatchSize(Math.max(1, workgroups), this.dispatchSize, this.maxDispatchDim);
+        compute.setupDispatch(this.dispatchSize.x, this.dispatchSize.y, 1);
+        this.device.computeDispatch([compute], name);
+    }
+
+    private setUniforms(
+        view: SceneView,
+        gx: number,
+        gy: number,
+        tilesX: number,
+        tilesY: number,
+        counts: [number, number],
+        target: number
+    ): void {
+        const o = this.options;
+        const b = view.basis;
+        const originX = gx * this.groupPixelW;
+        const originY = gy * this.groupPixelH;
+        this.groupOriginX = originX;
+        this.groupOriginY = originY;
+        // defocused splats spread their opacity thin; faint contributions still add up
+        this.minAlpha = o.projection === 'pinhole' && view.apertureScale > 0 ? 0 : MIN_ALPHA;
+        const values: Record<string, number> = {
+            rightX: b.right.x,
+            rightY: b.right.y,
+            rightZ: b.right.z,
+            _p0: 0,
+            downX: b.down.x,
+            downY: b.down.y,
+            downZ: b.down.z,
+            _p1: 0,
+            forwardX: b.forward.x,
+            forwardY: b.forward.y,
+            forwardZ: b.forward.z,
+            _p2: 0,
+            eyeX: b.eye.x,
+            eyeY: b.eye.y,
+            eyeZ: b.eye.z,
+            _p3: 0,
+            focalX: b.focalX,
+            focalY: b.focalY,
+            near: view.near,
+            _p4: 0,
+            focusDistance: view.focusDistance,
+            apertureScale: view.apertureScale,
+            offsetX: b.offsetX ?? 0,
+            offsetY: b.offsetY ?? 0,
+            imageWidth: o.imageWidth,
+            imageHeight: o.imageHeight,
+            _p5: 0,
+            chunkSize: this.capacity,
+            groupPixelMinX: originX,
+            groupPixelMinY: originY,
+            groupPixelMaxX: originX + tilesX * TILE_SIZE,
+            groupPixelMaxY: originY + tilesY * TILE_SIZE,
+            groupTilesX: tilesX,
+            groupTilesY: tilesY,
+            bgR: o.bgR,
+            bgG: o.bgG,
+            bgB: o.bgB,
+            bgA: o.bgA,
+            numSplats: this.numSplats,
+            countA: counts[0],
+            countB: counts[1],
+            sampleTarget: target,
+            partBase: 0,
+            _p9: 0
+        };
+        const computes = [
+            ...(this.keyCompute ? [this.keyCompute] : []),
+            ...this.projectParts.map((part) => part.compute),
+            this.countCompute,
+            this.scanCompute,
+            this.compactCompute,
+            this.finalizeCompute,
+            this.accumulateCompute,
+            this.resolveCompute,
+            this.errorCompute
+        ];
+        for (const c of computes) {
+            for (const name in values) c.setParameter(name, values[name]);
         }
     }
 
@@ -943,7 +1425,6 @@ class GpuSceneRasterizer {
      * @param allocate - Creates the buffers.
      */
     private async guardAllocation(allocate: () => void): Promise<void> {
-        // @ts-ignore - wgpu is the underlying GPUDevice on WebgpuGraphicsDevice.
         const wgpu = (
             this.device as {
                 wgpu?: {
@@ -965,176 +1446,11 @@ class GpuSceneRasterizer {
         }
     }
 
-    /**
-     * Keys buffer for `n` gaussians, and the depth sorter's ping-pong buffers:
-     * the sorter allocates on its first sort, so run one on the still-empty
-     * keys here, inside the caller's error scope.
-     *
-     * @param n - Gaussians in the scene.
-     */
-    private allocateSort(n: number): void {
-        // The depth sort borrows this as one of its ping-pong buffers
-        // (destructive keys), so it needs the sorter's copy usages.
-        this.depthKeysBuffer = new StorageBuffer(
-            this.device,
-            Math.max(4, n * 4),
-            BUFFERUSAGE_COPY_SRC | BUFFERUSAGE_COPY_DST
-        );
-        if (n > 0) {
-            this.depthSort.sort(this.depthKeysBuffer, n, 32, undefined, true, true);
-            this.submit();
-        }
-    }
-
-    /**
-     * Range buffers for the streamed path: the three layers for `rangeRows`
-     * gaussians, the identity order, and the working buffers.
-     *
-     * @param rangeRows - Most gaussians per range.
-     * @param numSHBands - Sizes the colour buffer.
-     */
-    private allocateRange(rangeRows: number, numSHBands: SHBands): void {
-        const device = this.device;
-        this.positionBuffer = new StorageBuffer(device, rangeRows * POSITION_F32 * 4, BUFFERUSAGE_COPY_DST);
-        this.geometricBuffer = new StorageBuffer(device, rangeRows * GEOMETRIC_F32 * 4, BUFFERUSAGE_COPY_DST);
-        this.colorBuffer = new StorageBuffer(device, rangeRows * colorStride(numSHBands), BUFFERUSAGE_COPY_DST);
-        this.identityOrderBuffer = new StorageBuffer(device, rangeRows * 4, BUFFERUSAGE_COPY_DST);
-        const identity = new Uint32Array(rangeRows);
-        for (let i = 0; i < rangeRows; i++) identity[i] = i;
-        this.identityOrderBuffer.write(0, identity, 0, rangeRows);
-        this.allocateWorking(rangeRows);
-    }
-
-    /**
-     * Per-row working buffers for `rows` gaussians: projection records,
-     * coverage, block-local scan offsets and block sums.
-     *
-     * @param rows - Rows the buffers hold.
-     */
-    private allocateWorking(rows: number): void {
-        const device = this.device;
-        const numBlocks = Math.ceil(rows / SCAN_BLOCK);
-        this.projBuffer = new StorageBuffer(device, Math.max(4, rows * PROJECTION_STRIDE_F32 * 4), 0);
-        this.coverageBuffer = new StorageBuffer(device, Math.max(4, rows * 4), 0);
-        // Read back one block at a time when a block's pairs exceed the cap.
-        this.emitOffsetBuffer = new StorageBuffer(device, Math.max(4, rows * 4), BUFFERUSAGE_COPY_SRC);
-        this.blockSumsBuffer = new StorageBuffer(device, Math.max(1, numBlocks) * 4, BUFFERUSAGE_COPY_SRC);
-        this.blockPrefix = new Uint32Array(numBlocks + 1);
-        this.blockBefore = new Float64Array(numBlocks + 1);
-    }
-
-    private bindWorking(): void {
-        this.depthKeysCompute.setParameter('sortKeys', this.depthKeysBuffer ?? this.coverageBuffer);
-        this.projectCompute.setParameter('position', this.positionBuffer);
-        this.projectCompute.setParameter('geometric', this.geometricBuffer);
-        this.projectCompute.setParameter('color', this.colorBuffer);
-        if (this.streamed) this.projectCompute.setParameter('order', this.identityOrderBuffer);
-        this.projectCompute.setParameter('projected', this.projBuffer);
-        this.projectCompute.setParameter('coverage', this.coverageBuffer);
-        this.scanBlocksCompute.setParameter('coverage', this.coverageBuffer);
-        this.scanBlocksCompute.setParameter('emitOffset', this.emitOffsetBuffer);
-        this.scanBlocksCompute.setParameter('blockSums', this.blockSumsBuffer);
-        this.scanSumsCompute.setParameter('blockSums', this.blockSumsBuffer);
-        this.emitCompute.setParameter('projected', this.projBuffer);
-        this.emitCompute.setParameter('emitOffset', this.emitOffsetBuffer);
-        this.emitCompute.setParameter('coverage', this.coverageBuffer);
-        this.emitCompute.setParameter('blockPrefix', this.blockSumsBuffer);
-        this.rasterizeCompute.setParameter('projected', this.projBuffer);
-    }
-
-    private ensurePairCapacity(pairs: number): void {
-        if (pairs <= this.pairCapacity) return;
-        this.tileKeysBuffer?.destroy();
-        this.splatValuesBuffer?.destroy();
-        this.tileKeysBuffer = new StorageBuffer(this.device, pairs * 4, 0);
-        this.splatValuesBuffer = new StorageBuffer(this.device, pairs * 4, 0);
-        this.pairCapacity = pairs;
-    }
-
-    private dispatch2D(compute: Compute, workgroups: number, name: string): void {
-        Compute.calcDispatchSize(Math.max(1, workgroups), this.dispatchSize, this.maxDispatchDim);
-        compute.setupDispatch(this.dispatchSize.x, this.dispatchSize.y, 1);
-        this.device.computeDispatch([compute], name);
-    }
-
-    private setUniforms(
-        view: SceneView,
-        gx: number,
-        gy: number,
-        tilesX: number,
-        tilesY: number,
-        sliceIndex: number,
-        sliceCount: number
-    ): void {
-        const o = this.options;
-        const b = view.basis;
-        const originX = gx * this.groupPixelW;
-        const originY = gy * this.groupPixelH;
-        const maxX = originX + tilesX * TILE_SIZE;
-        const maxY = originY + tilesY * TILE_SIZE;
-        const computes = [
-            this.depthKeysCompute,
-            this.clearStateCompute,
-            this.projectCompute,
-            this.scanBlocksCompute,
-            this.scanSumsCompute,
-            this.emitCompute,
-            this.initTileOffsetsCompute,
-            this.findBoundariesCompute,
-            this.rasterizeCompute,
-            this.finalizeCompute
-        ];
-        if (this.accumulateCompute) computes.push(this.accumulateCompute);
-        for (const c of computes) {
-            c.setParameter('rightX', b.right.x);
-            c.setParameter('rightY', b.right.y);
-            c.setParameter('rightZ', b.right.z);
-            c.setParameter('_p0', 0);
-            c.setParameter('downX', b.down.x);
-            c.setParameter('downY', b.down.y);
-            c.setParameter('downZ', b.down.z);
-            c.setParameter('_p1', 0);
-            c.setParameter('forwardX', b.forward.x);
-            c.setParameter('forwardY', b.forward.y);
-            c.setParameter('forwardZ', b.forward.z);
-            c.setParameter('_p2', 0);
-            c.setParameter('eyeX', b.eye.x);
-            c.setParameter('eyeY', b.eye.y);
-            c.setParameter('eyeZ', b.eye.z);
-            c.setParameter('_p3', 0);
-            c.setParameter('focalX', b.focalX);
-            c.setParameter('focalY', b.focalY);
-            c.setParameter('near', view.near);
-            c.setParameter('_p4', 0);
-            c.setParameter('focusDistance', view.focusDistance);
-            c.setParameter('apertureScale', view.apertureScale);
-            c.setParameter('offsetX', b.offsetX ?? 0);
-            c.setParameter('offsetY', b.offsetY ?? 0);
-            c.setParameter('imageWidth', o.imageWidth);
-            c.setParameter('imageHeight', o.imageHeight);
-            c.setParameter('_p5', 0);
-            c.setParameter('chunkSize', this.capacity);
-            c.setParameter('groupPixelMinX', originX);
-            c.setParameter('groupPixelMinY', originY);
-            c.setParameter('groupPixelMaxX', maxX);
-            c.setParameter('groupPixelMaxY', maxY);
-            c.setParameter('groupTilesX', tilesX);
-            c.setParameter('groupTilesY', tilesY);
-            c.setParameter('groupPixelOriginX', originX);
-            c.setParameter('groupPixelOriginY', originY);
-            c.setParameter('bgR', o.bgR);
-            c.setParameter('bgG', o.bgG);
-            c.setParameter('bgB', o.bgB);
-            c.setParameter('bgA', o.bgA);
-            c.setParameter('numSplats', this.numSplats);
-            c.setParameter('rangeStart', 0);
-            c.setParameter('emitBase', 0);
-            c.setParameter('sliceIndex', sliceIndex);
-            c.setParameter('sliceCount', sliceCount);
-            c.setParameter('_p7', 0);
-            c.setParameter('_p8', 0);
-            c.setParameter('_p9', 0);
-        }
+    // Resolves once the GPU has finished the submitted work (a timer tick on a
+    // device without the queue).
+    private workDone(): Promise<void> {
+        const queue = (this.device as { wgpu?: { queue?: { onSubmittedWorkDone(): Promise<void> } } }).wgpu?.queue;
+        return queue ? queue.onSubmittedWorkDone() : new Promise((resolve) => setTimeout(resolve, 0));
     }
 
     private submit(): void {
@@ -1146,27 +1462,49 @@ class GpuSceneRasterizer {
         submit.call(this.device);
     }
 
+    private destroyParts(parts: PartCompute[]): void {
+        for (const part of parts) {
+            part.compute.destroy();
+            const k = this.computes.indexOf(part.compute);
+            if (k >= 0) this.computes.splice(k, 1);
+        }
+        parts.length = 0;
+    }
+
     private releaseScene(): void {
-        this.positionBuffer?.destroy();
-        this.geometricBuffer?.destroy();
-        this.colorBuffer?.destroy();
-        this.scenePositionBuffer?.destroy();
-        this.depthKeysBuffer?.destroy();
-        this.identityOrderBuffer?.destroy();
-        this.projBuffer?.destroy();
-        this.coverageBuffer?.destroy();
-        this.emitOffsetBuffer?.destroy();
-        this.blockSumsBuffer?.destroy();
+        if (this.keyCompute) {
+            this.keyCompute.destroy();
+            this.computes.splice(this.computes.indexOf(this.keyCompute), 1);
+            this.keyCompute = null;
+        }
+        this.destroyParts(this.projectParts);
+        for (const buffer of [
+            this.positionBuffer,
+            this.geometricBuffer,
+            this.colorBuffer,
+            this.scenePositionBuffer,
+            this.depthKeysBuffer,
+            this.cacheBuffer,
+            this.keysBuffer,
+            this.compactKeysBuffer,
+            this.compactIndicesBuffer,
+            this.blockOffsetsBuffer
+        ]) {
+            buffer?.destroy();
+        }
         this.positionBuffer = this.geometricBuffer = this.colorBuffer = this.scenePositionBuffer = null;
-        this.depthKeysBuffer = this.identityOrderBuffer = this.projBuffer = null;
-        this.coverageBuffer = this.emitOffsetBuffer = this.blockSumsBuffer = null;
+        this.depthKeysBuffer = this.cacheBuffer = this.keysBuffer = null;
+        this.compactKeysBuffer = this.compactIndicesBuffer = this.blockOffsetsBuffer = null;
         this.orderReadback = new Uint32Array(0);
         this.numSplats = 0;
         this.capacity = 0;
         this.streamed = false;
-        // The sorter keeps its ping-pong buffers across sorts of one count:
-        // a fresh one, so a fallback after a refused allocation never reuses
-        // the failed buffers and an unused sorter holds nothing.
+        this.ready = false;
+        // The sorters keep their ping-pong buffers across sorts: fresh ones,
+        // so a fallback after a refused allocation never reuses the failed
+        // buffers and an unused sorter holds nothing.
+        this.sorter.destroy();
+        this.sorter = new ComputeRadixSort(this.device, { indirect: true });
         this.depthSort.destroy();
         this.depthSort = new ComputeRadixSort(this.device);
     }
@@ -1174,26 +1512,71 @@ class GpuSceneRasterizer {
     /** Release all GPU resources. */
     destroy(): void {
         this.releaseScene();
-        this.tileKeysBuffer?.destroy();
-        this.splatValuesBuffer?.destroy();
-        this.visibleCountBuffer.destroy();
-        this.tileOffsetsBuffer.destroy();
-        this.totalPairsBuffer.destroy();
-        this.runningStateBuffer.destroy();
-        this.outputBuffer.destroy();
-        this.accumBuffer?.destroy();
-        this.radixSort.destroy();
+        this.sorter.destroy();
         this.depthSort.destroy();
+        this.visibleCountBuffer.destroy();
+        this.survivorsBuffer.destroy();
+        this.outputBuffer.destroy();
+        this.accumABuffer?.destroy();
+        this.accumBBuffer?.destroy();
+        this.histogramBuffer.destroy();
+        this.drawBindGroup.destroy();
+        this.drawCommands.destroy();
+        this.argsFormat.destroy();
+        this.drawParams.destroy();
+        this.drawShader.destroy();
+        this.drawFormat.destroy();
+        this.vertexBuffer.destroy();
+        this.indexBuffer.destroy();
+        this.renderTarget.destroy();
+        this.colorTexture.destroy();
         for (const c of this.computes) c.destroy();
         for (const s of this.shaders) s.destroy();
         for (const f of this.bgFormats) f.destroy();
     }
 }
 
+/**
+ * Read a source's LOD 0 chunk by chunk and hand each to `sink` with its row
+ * offset. Buffers are released after the sink returns.
+ *
+ * @param source - The scene.
+ * @param pool - Pool for the read buffers.
+ * @param layers - Layers to read.
+ * @param sink - Consumes one chunk.
+ */
+const readChunks = async (
+    source: ChunkSource,
+    pool: ChunkDataPool,
+    layers: SceneLayer[],
+    sink: (rowStart: number, count: number, data: Partial<Record<SceneLayer, ChunkData>>) => void
+): Promise<void> => {
+    const { meta } = source;
+    const n = meta.lodCounts[0];
+    const chunkSize = meta.chunkSize;
+    const numChunks = meta.numChunks[0] ?? 0;
+    for (let k = 0; k < numChunks; k++) {
+        const count = Math.min(chunkSize, n - k * chunkSize);
+        const data: Partial<Record<SceneLayer, ChunkData>> = {};
+        const request: ReadRequest = { chunkIndex: k, lod: 0, ...data };
+        for (const layer of layers) {
+            const cd = pool.acquire(layer, meta.layouts[layer]!, count);
+            data[layer] = cd;
+            (request as Record<string, unknown>)[layer] = cd;
+        }
+        await source.read(request);
+        sink(k * chunkSize, count, data);
+        for (const layer of layers) data[layer]!.release();
+    }
+};
+
 export {
     GpuSceneRasterizer,
     ResidentUploadError,
-    unwrapPrefixes,
+    histogramP99,
+    type RenderedFrame,
+    type RenderOptions,
+    type SamplePlan,
     type SceneRasterizerOptions,
     type SceneView,
     type StreamedRange,

@@ -3,8 +3,14 @@ import { describe, it } from 'node:test';
 
 import { Vec3 } from 'playcanvas';
 
-import { buildApertureCameras, buildCameraBasis } from '../src/lib/render/camera.js';
+import { aperturePoints, buildCameraBasis, lensCamera } from '../src/lib/render/camera.js';
 import { writeImage } from '../src/lib/writers/write-image.js';
+
+// the lens views a fixed lens-only frame renders (see sampling.ts)
+const buildApertureCameras = (camera, radius, samples) => {
+    const points = aperturePoints(samples);
+    return Array.from({ length: samples }, (_, i) => lensCamera(camera, radius, points[i * 2], points[i * 2 + 1]));
+};
 
 const project = (camera, point) => {
     const b = buildCameraBasis(camera);
@@ -16,12 +22,17 @@ const project = (camera, point) => {
 };
 
 describe('aperture cameras', () => {
-    it('rejects invalid sample counts and equirect aperture sampling before creating a device', async () => {
+    it('rejects invalid sampling settings and ortho depth of field before creating a device', async () => {
         const options = { createDevice: () => assert.fail('validation must run before device creation') };
-        for (const dofSamples of [0, -1, 1.5, NaN, Infinity]) {
-            await assert.rejects(writeImage({ ...options, fStop: 1, dofSamples }, null), /dof-samples must be a positive integer/);
+        for (const samples of [0, -1, 1.5, NaN, Infinity]) {
+            await assert.rejects(writeImage({ ...options, fStop: 1, samples }, null), /samples must be a positive integer/);
+            await assert.rejects(writeImage({ ...options, fStop: 1, maxSamples: samples }, null), /max-samples must be a positive integer/);
         }
-        await assert.rejects(writeImage({ ...options, projection: 'equirect', dofSamples: 32 }, null), /dof-samples is not valid/);
+        for (const quality of ['best', 0, -1, NaN]) {
+            await assert.rejects(writeImage({ ...options, fStop: 1, quality }, null), /Invalid sampling quality/);
+        }
+        await assert.rejects(writeImage({ ...options, projection: 'ortho', orthoHeight: 1, fStop: 2 }, null), /not valid with --projection ortho/);
+        await assert.rejects(writeImage({ ...options, projection: 'ortho' }, null), /positive --ortho-height/);
     });
 
     const camera = {
