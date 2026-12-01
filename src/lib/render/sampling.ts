@@ -86,7 +86,9 @@ const qualityError = (quality: SamplingQuality | number = 'normal'): number => {
     const error = typeof quality === 'number' ? quality : QUALITY_ERROR[quality];
     // the error estimate resolves 1 / ERROR_BINS_PER_LSB levels: a finer target could never be met
     if (!(error >= 1 / ERROR_BINS_PER_LSB) || !Number.isFinite(error)) {
-        throw new Error(`Invalid sampling quality: ${quality}. Use draft, normal, high or an error of at least ${1 / ERROR_BINS_PER_LSB} levels.`);
+        throw new Error(
+            `Invalid sampling quality: ${quality}. Use draft, normal, high or an error of at least ${1 / ERROR_BINS_PER_LSB} levels.`
+        );
     }
     return error;
 };
