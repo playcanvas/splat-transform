@@ -7,9 +7,11 @@ import { writeFile } from '../io/write';
 import type { FileSystem } from '../io/write';
 import { SceneRenderer } from '../render';
 import type { SceneTier } from '../render';
-import { buildApertureCameras } from '../render/camera';
+import { lensCamera } from '../render/camera';
 import type { Projection, RenderCamera } from '../render/camera';
 import type { CameraTrack } from '../render/camera-track';
+import { DEFAULT_MAX_SAMPLES, qualityError } from '../render/sampling';
+import type { SamplingQuality } from '../render/sampling';
 import type { DeviceCreator } from '../types';
 import { fmtBytes, fmtTime, logger, Transform, WebPCodec } from '../utils';
 import { runEncodeWebp, WorkerQueue } from '../workers';
@@ -23,12 +25,6 @@ type Vec3Like = { x: number; y: number; z: number };
  * while the next one renders. Bounds the RGBA frames held in memory.
  */
 const MAX_PENDING_ENCODES = 4;
-
-/** Renders averaged per motion-blurred frame unless the caller sets `motionSamples`. */
-const DEFAULT_MOTION_SAMPLES = 16;
-
-/** Aperture samples per instant unless the caller sets `dofSamples`. */
-const DEFAULT_DOF_SAMPLES = 32;
 
 /**
  * Options for writing a rendered splat image.
@@ -52,8 +48,13 @@ type WriteImageOptions = {
      * - `'equirect'` — full 360° × 180° equirectangular panorama from
      *   `cameraPosition`. Ignores `fov`. Requires `width === 2 × height`;
      *   default resolution is 2048 × 1024.
+     * - `'ortho'` — orthographic camera showing `orthoHeight` world units
+     *   above and below the image centre. Ignores `fov`; no depth of field.
      */
     projection?: Projection;
+
+    /** Half the image height in world units, for `projection: 'ortho'` (required there). */
+    orthoHeight?: number;
 
     /** Camera position in world space. Default: (2, 1, -2). Ignored with `cameraTrack`. */
     cameraPosition?: Vec3Like;
@@ -92,14 +93,6 @@ type WriteImageOptions = {
     fStop?: number;
 
     /**
-     * Circular-aperture samples averaged for depth of field. Default: 32.
-     * Higher counts reduce sampling artifacts and cost more render passes.
-     * With motion blur, each of its instants uses this many samples.
-     * Has no effect without `fStop`; one sample renders the lens center.
-     */
-    dofSamples?: number;
-
-    /**
      * Camera-space Z of the focus plane in world units. Defaults to the
      * distance from `cameraPosition` to `lookAt` along the forward axis
      * (i.e. focus on the look-at point) when `fStop` is set. Has no
@@ -122,7 +115,7 @@ type WriteImageOptions = {
      * motion blur: the camera moves from (`cameraPosition`, `lookAt`,
      * `up`) at shutter-open to (`cameraEndPosition`, `lookAtEnd`,
      * `upEnd`) at shutter-close, and the frame averages renders at
-     * `motionSamples` instants across the shutter. Not valid with
+     * instants across the shutter (see `samples`). Not valid with
      * `cameraTrack`, whose motion blur comes from `shutter`.
      */
     cameraEndPosition?: Vec3Like;
@@ -150,14 +143,27 @@ type WriteImageOptions = {
     shutter?: number;
 
     /**
-     * Renders averaged per motion-blurred frame, at evenly spaced instants
-     * across the shutter; cost is N× a single render. Each instant is
-     * composited exactly, so the mean converges to the true time average
-     * as N grows; too few instants show as discrete copies wherever the
-     * motion between them exceeds a couple of pixels. Default: `16`.
-     * Only meaningful when motion blur is enabled.
+     * Renders averaged per frame under motion blur and/or depth of field,
+     * each at its own shutter instant and lens point (one sample covers
+     * both, so the counts do not multiply). Exactly this many, with
+     * stratified instants and evenly spread lens points; the output is the
+     * same on every run. Cost is N× a single render. Without `samples` the
+     * frame samples adaptively to `quality`. Ignored for frames without
+     * motion blur or depth of field, which are one render.
      */
-    motionSamples?: number;
+    samples?: number;
+
+    /**
+     * Adaptive sampling target when `samples` is not set: `'draft'`,
+     * `'normal'` or `'high'`, or the error itself. A frame renders samples
+     * until the estimated 99th-percentile pixel error falls to 2, 1 or 0.5
+     * output levels (out of 255), so a frame with little blur stops early
+     * and a fast pan keeps going. Default `'normal'`.
+     */
+    quality?: SamplingQuality | number;
+
+    /** Most samples an adaptive frame renders. Default: 512. */
+    maxSamples?: number;
 
     /**
      * Camera animation to render as a frame sequence. Poses come from the
@@ -238,12 +244,14 @@ const writeImage = async (options: WriteImageOptions, fs: FileSystem): Promise<v
         up = { x: 0, y: 1, z: 0 },
         background = { r: 0, g: 0, b: 0, a: 1 },
         fStop,
-        dofSamples,
+        orthoHeight,
         cameraEndPosition,
         lookAtEnd,
         upEnd,
         shutter,
-        motionSamples,
+        samples,
+        quality,
+        maxSamples,
         cameraTrack,
         frames,
         webpEffort,
@@ -273,9 +281,6 @@ const writeImage = async (options: WriteImageOptions, fs: FileSystem): Promise<v
                 'writeImage: --f-stop is not valid with --projection equirect (defocus blur needs a focal length, which the equirect projection does not have).'
             );
         }
-        if (dofSamples !== undefined) {
-            throw new Error('writeImage: --dof-samples is not valid with --projection equirect.');
-        }
         if (focusDistance !== undefined) {
             throw new Error('writeImage: --focus-distance is not valid with --projection equirect.');
         }
@@ -293,6 +298,20 @@ const writeImage = async (options: WriteImageOptions, fs: FileSystem): Promise<v
         if (width !== 2 * height) {
             throw new Error(`writeImage: equirect requires width === 2 × height (got ${width}x${height}).`);
         }
+    } else if (projection === 'ortho') {
+        if (fov !== undefined) {
+            throw new Error('writeImage: --camera-fov is not valid with --projection ortho; set --ortho-height.');
+        }
+        if (fStop !== undefined || focusDistance !== undefined) {
+            throw new Error(
+                'writeImage: depth of field (--f-stop, --focus-distance) is not valid with --projection ortho.'
+            );
+        }
+        if (!(orthoHeight! > 0)) {
+            throw new Error(`writeImage: --projection ortho needs a positive --ortho-height, got ${orthoHeight}.`);
+        }
+        width ??= 1280;
+        height ??= 720;
     } else {
         fov ??= 60;
         width ??= 1280;
@@ -311,11 +330,18 @@ const writeImage = async (options: WriteImageOptions, fs: FileSystem): Promise<v
         }
     }
 
-    const dofEnabled = projection !== 'equirect' && fStop !== undefined;
-    const dofN = dofEnabled ? (dofSamples ?? DEFAULT_DOF_SAMPLES) : 1;
-    if (dofSamples !== undefined && (!Number.isInteger(dofSamples) || dofSamples < 1)) {
-        throw new Error(`writeImage: --dof-samples must be a positive integer, got ${dofSamples}.`);
+    if (orthoHeight !== undefined && projection !== 'ortho') {
+        throw new Error('writeImage: --ortho-height is only valid with --projection ortho.');
     }
+    const dofEnabled = projection === 'pinhole' && fStop !== undefined;
+    if (samples !== undefined && (!Number.isInteger(samples) || samples < 1)) {
+        throw new Error(`writeImage: --samples must be a positive integer, got ${samples}.`);
+    }
+    if (maxSamples !== undefined && (!Number.isInteger(maxSamples) || maxSamples < 1)) {
+        throw new Error(`writeImage: --max-samples must be a positive integer, got ${maxSamples}.`);
+    }
+    // validates the quality setting
+    const errorTarget = qualityError(quality);
 
     // Motion blur. Along a start→end segment it is enabled by
     // `--camera-pos-end`, with the end pose defaulting to the start pose
@@ -327,13 +353,9 @@ const writeImage = async (options: WriteImageOptions, fs: FileSystem): Promise<v
         );
     }
     const motionEnabled = cameraTrack ? shutter !== undefined && shutter > 0 : cameraEndPosition !== undefined;
-    const motionN = motionEnabled ? (motionSamples ?? DEFAULT_MOTION_SAMPLES) : 1;
     const motionShutter = motionEnabled ? (shutter ?? 0.5) : 0;
     if (motionEnabled && (motionShutter < 0 || motionShutter > 1)) {
         throw new Error(`writeImage: --shutter must be in [0, 1], got ${motionShutter}.`);
-    }
-    if (motionEnabled && (!Number.isInteger(motionN) || motionN < 1)) {
-        throw new Error(`writeImage: --motion-samples must be a positive integer, got ${motionN}.`);
     }
 
     // Frame range: a single frame without a track, else the track's frames.
@@ -383,7 +405,7 @@ const writeImage = async (options: WriteImageOptions, fs: FileSystem): Promise<v
     const lookEnd = toDataPoint(lookAtEnd ?? lookAt);
     const upStart = toDataDir(up);
     const upEndR = toDataDir(upEnd ?? up);
-    const optionFov = projection === 'equirect' ? 0 : fov!;
+    const optionFov = projection === 'pinhole' ? fov! : 0;
 
     // Pose at time t. Along a segment, t ∈ [0, 1] from the start to the end
     // pose (normalized lerp for `up` so it stays unit-length when the two
@@ -396,7 +418,7 @@ const writeImage = async (options: WriteImageOptions, fs: FileSystem): Promise<v
                   pos: toDataPoint(p.position),
                   tgt: toDataPoint(p.target),
                   up: p.up ? toDataDir(p.up) : upStart,
-                  fov: projection === 'equirect' ? 0 : p.fov
+                  fov: projection === 'pinhole' ? p.fov : 0
               };
           }
         : (t) => {
@@ -423,8 +445,8 @@ const writeImage = async (options: WriteImageOptions, fs: FileSystem): Promise<v
     // Defocus is integrated over the lens below, not applied to each splat.
     const buildCamera = (pose: Pose): RenderCamera => {
         const { pos, tgt, up: u } = pose;
-        const fovY = projection === 'equirect' ? 0 : (pose.fov * Math.PI) / 180;
-        if (projection !== 'equirect' && !(fovY > 0 && fovY < Math.PI)) {
+        const fovY = projection === 'pinhole' ? (pose.fov * Math.PI) / 180 : 0;
+        if (projection === 'pinhole' && !(fovY > 0 && fovY < Math.PI)) {
             throw new Error(`writeImage: invalid fov ${pose.fov}° on the camera track.`);
         }
         let fDist = 0;
@@ -447,6 +469,7 @@ const writeImage = async (options: WriteImageOptions, fs: FileSystem): Promise<v
             target: new Vec3(tgt.x, tgt.y, tgt.z),
             up: new Vec3(u.x, u.y, u.z),
             fovY,
+            orthoHeight: orthoHeight !== undefined ? orthoHeight * (toData ? toData.scale : 1) : undefined,
             width: width!,
             height: height!,
             near,
@@ -462,9 +485,11 @@ const writeImage = async (options: WriteImageOptions, fs: FileSystem): Promise<v
 
     if (projection === 'equirect') {
         logger.info(`${width}x${height} equirect`);
+    } else if (projection === 'ortho') {
+        logger.info(`${width}x${height} ortho, half height ${orthoHeight}`);
     } else if (dofEnabled) {
         logger.info(
-            `${width}x${height} fov ${+firstPose.fov.toFixed(3)}° f/${fStop} focus ${startCamera.focusDistance!.toFixed(3)} sensor ${options.sensorSize ?? 0.024}, ${dofN} aperture samples`
+            `${width}x${height} fov ${+firstPose.fov.toFixed(3)}° f/${fStop} focus ${startCamera.focusDistance!.toFixed(3)} sensor ${options.sensorSize ?? 0.024}`
         );
     } else {
         logger.info(`${width}x${height} fov ${+firstPose.fov.toFixed(3)}°`);
@@ -475,7 +500,14 @@ const writeImage = async (options: WriteImageOptions, fs: FileSystem): Promise<v
         );
     }
     if (motionEnabled) {
-        logger.info(`motion blur: shutter ${motionShutter}, ${motionN} sample${motionN === 1 ? '' : 's'}`);
+        logger.info(`motion blur: shutter ${motionShutter}`);
+    }
+    if (motionEnabled || dofEnabled) {
+        logger.info(
+            samples !== undefined
+                ? `${samples} sample${samples === 1 ? '' : 's'} per frame`
+                : `adaptive sampling: to ${errorTarget} level${errorTarget === 1 ? '' : 's'} (99th percentile), at most ${maxSamples ?? DEFAULT_MAX_SAMPLES} samples per frame`
+        );
     }
 
     // Resident when the scene fits the device and the budget: one upload,
@@ -500,36 +532,34 @@ const writeImage = async (options: WriteImageOptions, fs: FileSystem): Promise<v
     try {
         const tier = await scene.upload();
         logger.info(`${tierNote[tier]} (${fmtBytes(scene.gpuBytes)})`);
-        const apertureViews = (camera: RenderCamera): RenderCamera[] => {
-            if (!dofEnabled) return [camera];
-            // Focal length from the vertical sensor size and FOV; the
-            // entrance-pupil diameter is focal length / f-number.
-            const radius = sensorSize / (4 * fStop! * Math.tan(camera.fovY * 0.5));
-            return buildApertureCameras(camera, radius, dofN);
-        };
+        // The lens radius from the vertical sensor size and FOV: the
+        // entrance-pupil diameter is the focal length over the f-number.
+        const lensRadius = (camera: RenderCamera) => sensorSize / (4 * fStop! * Math.tan(camera.fovY * 0.5));
 
         // One output frame centered on time `center`, its shutter spanning
         // ±halfWin around it. Along a track the window is clipped to the
         // track's frames: a looping timeline wraps from its last frame back
         // to its first, and a shutter reaching into that jump would ghost the
-        // end frames of a clip that plays once.
-        const renderFrame = (center: number, halfWin: number): Promise<Uint8Array> => {
-            if (!motionEnabled) {
-                return scene.renderSlices(apertureViews(buildCamera(poseAt(center))));
-            }
+        // end frames of a clip that plays once. Each sample renders the pose
+        // at its shutter instant from its lens point, composited exactly and
+        // accumulated on the GPU in linear light; the frame quantizes once.
+        let frameSamples = 0;
+        const renderFrame = async (center: number, halfWin: number): Promise<Uint8Array> => {
             const t0 = cameraTrack ? Math.max(0, center - halfWin) : center - halfWin;
             const t1 = cameraTrack ? Math.min(cameraTrack.frameCount - 1, center + halfWin) : center + halfWin;
-            // Frame averaging: render the pose at N evenly spaced instants
-            // across the shutter and accumulate them on the GPU in linear
-            // light, quantizing once. Each instant resolves visibility, so
-            // the mean converges as N grows; too few samples show as
-            // discrete copies where the motion between them exceeds a couple
-            // of pixels.
-            const instants: RenderCamera[] = [];
-            for (let i = 0; i < motionN; i++) {
-                instants.push(...apertureViews(buildCamera(poseAt(t0 + ((t1 - t0) * (i + 0.5)) / motionN))));
-            }
-            return scene.renderSlices(instants);
+            const frame = await scene.renderFrame({
+                camera: (t, x, y) => {
+                    const camera = buildCamera(poseAt(motionEnabled ? t0 + (t1 - t0) * t : center));
+                    return dofEnabled ? lensCamera(camera, lensRadius(camera), x, y) : camera;
+                },
+                motion: motionEnabled,
+                lens: dofEnabled,
+                samples,
+                quality,
+                maxSamples
+            });
+            frameSamples = frame.samples;
+            return frame.pixels;
         };
 
         const webPCodec = await WebPCodec.create(); // cheap: create() memoizes the wasm module
@@ -538,6 +568,7 @@ const writeImage = async (options: WriteImageOptions, fs: FileSystem): Promise<v
         if (!cameraTrack) {
             // A still is the start pose; a blurred frame centres on the segment.
             const rgba = await renderFrame(motionEnabled ? 0.5 : 0, halfWin);
+            if (motionEnabled || dofEnabled) logger.info(`${frameSamples} samples`);
             const encodingGroup = logger.group('Encoding');
             const webp = webPCodec.encodeLosslessRGBA(rgba, width, height, width * 4, webpEffort);
             encodingGroup.end();
@@ -551,6 +582,9 @@ const writeImage = async (options: WriteImageOptions, fs: FileSystem): Promise<v
             const tStart = performance.now();
             let renderMs = 0;
             let totalBytes = 0;
+            let minSamples = Infinity;
+            let maxFrameSamples = 0;
+            let sumSamples = 0;
             let encodeError: unknown = null;
             const pending = new Set<Promise<void>>();
             const encodeFrame = async (rgba: Uint8Array, frameFile: string): Promise<void> => {
@@ -566,6 +600,9 @@ const writeImage = async (options: WriteImageOptions, fs: FileSystem): Promise<v
                 const t0 = performance.now();
                 const rgba = await renderFrame(f, halfWin);
                 renderMs += performance.now() - t0;
+                minSamples = Math.min(minSamples, frameSamples);
+                maxFrameSamples = Math.max(maxFrameSamples, frameSamples);
+                sumSamples += frameSamples;
                 const job: Promise<void> = encodeFrame(rgba, frameFilename(filename, f, frameEnd)).finally(() =>
                     pending.delete(job)
                 );
@@ -583,6 +620,11 @@ const writeImage = async (options: WriteImageOptions, fs: FileSystem): Promise<v
             logger.info(
                 `${frameCount} frames ${first} … ${last} (${fmtBytes(totalBytes)}): render ${fmtTime(renderMs)}, total ${fmtTime(performance.now() - tStart)} with encode ${where}`
             );
+            if (motionEnabled || dofEnabled) {
+                logger.info(
+                    `samples per frame: ${minSamples}–${maxFrameSamples}, mean ${+(sumSamples / frameCount).toFixed(1)}`
+                );
+            }
         }
     } finally {
         scene.destroy();

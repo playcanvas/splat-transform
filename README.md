@@ -309,9 +309,11 @@ Apply when writing `.voxel.json` (sparse voxel octree for collision detection). 
 Apply when writing `.webp` (lossless WebP rendered via GPU rasterizer).
 
 ```none
-    --projection       <pinhole|equirect>  Camera projection. Default: pinhole.
+    --projection       <pinhole|equirect|ortho>  Camera projection. Default: pinhole.
                                         equirect = 360°×180° panorama from --camera-pos; --camera-fov must be
                                         omitted; --resolution must be 2:1 (default 2048x1024).
+                                        ortho = orthographic view sized by --ortho-height; no depth of field.
+    --ortho-height     <n>              Half the image height in world units. Required with --projection ortho.
     --camera-pos       <x,y,z>          Camera position in world space. Default: 2,1,-2
     --camera-target    <x,y,z>          Camera target point. Default: 0,0,0
     --camera-up        <x,y,z>          World up vector. Default: 0,1,0
@@ -327,8 +329,6 @@ Apply when writing `.webp` (lossless WebP rendered via GPU rasterizer).
                                         smaller = more blur. Pinhole only. Default: disabled (no defocus).
     --focus-distance   <n>              Camera-space Z of the focus plane (world units). Default: distance to --camera-target.
                                         Pinhole only; only meaningful with --f-stop.
-    --dof-samples      <n>              Aperture samples per instant with --f-stop. Default: 32. More samples reduce
-                                        sampling artifacts at greater cost; multiplies --motion-samples when combined.
     --sensor-size      <n>              Vertical sensor height in world units. Gives --f-stop a physical meaning.
                                         Default: 0.024 (35mm full-frame, world units = meters). Scale to your world:
                                         world unit = decimeter → 0.24, world unit = millimeter → 24.
@@ -340,9 +340,13 @@ Apply when writing `.webp` (lossless WebP rendered via GPU rasterizer).
     --shutter          <0..1>           Fraction of the start→end segment averaged, centered on its midpoint. Default: 0.5.
                                         With --camera-track, fraction of the frame interval averaged around each frame.
                                         Default for tracks: off. 1.0 = full interval; 0.5 = 180° shutter.
-    --motion-samples   <n>              Renders averaged per motion-blurred frame, at evenly spaced instants across
-                                        the shutter. Cost is N× a single render; too few show as discrete copies
-                                        where the motion between instants exceeds a couple of pixels. Default: 16.
+    --quality          <draft|normal|high|n>  Adaptive sampling for depth of field and motion blur: render samples
+                                        (each at its own shutter instant and lens point) until the estimated
+                                        99th-percentile pixel error falls to 2, 1 or 0.5 output levels, or n levels.
+                                        Default: normal. A frame with little blur stops early, a fast pan keeps going.
+    --samples          <n>              Render exactly n samples per blurred frame instead (stratified instants,
+                                        evenly spread lens points); the output is the same on every run.
+    --max-samples      <n>              Most samples an adaptive frame renders. Default: 512.
     --camera-track     <path>           Render a camera animation as a frame sequence: a supersplat editor project
                                         (.ssproj directory or its document.json), a viewer settings.json with
                                         animTracks, or a JSON { frameRate, frames: [{ position, target, fov, up }] }.
@@ -538,8 +542,11 @@ splat-transform input.ply view.webp --background 0,0,0,0
 # Defocus blur (focus on camera-target, f/2.8 aperture)
 splat-transform input.ply view.webp --f-stop 2.8
 
-# Smoother aperture sampling for strongly defocused edges
-splat-transform input.ply view.webp --f-stop 1 --dof-samples 64
+# Strong defocus at the highest adaptive quality
+splat-transform input.ply view.webp --f-stop 1 --quality high
+
+# Exactly 64 samples, the same output on every run and GPU
+splat-transform input.ply view.webp --f-stop 1 --samples 64
 
 # Defocus with explicit focus distance and a smaller world scale
 splat-transform input.ply view.webp \
@@ -549,13 +556,16 @@ splat-transform input.ply view.webp \
 splat-transform input.ply pano.webp \
     --projection equirect --camera-pos 0,1,0 --camera-target 0,1,1
 
-# Camera motion blur (dolly from start to end pose over a 180° shutter, 16 instants averaged)
+# Camera motion blur (dolly from start to end pose over a 180° shutter)
 splat-transform input.ply view.webp \
-    --camera-pos 2,1,-2 --camera-pos-end 3,1,-2 \
-    --shutter 0.5 --motion-samples 16
+    --camera-pos 2,1,-2 --camera-pos-end 3,1,-2 --shutter 0.5
+
+# Orthographic view, 4 world units tall
+splat-transform input.ply plan.webp --projection ortho --ortho-height 2 \
+    --camera-pos 0,10,0 --camera-target 0,0,0 --camera-up 0,0,1
 ```
 
-Depth of field and motion blur resolve visibility separately for each sample, then average in linear light before encoding the final image. Reconstructed splat colours are treated as sRGB; transparent outputs use premultiplied linear colour during averaging. When both effects are enabled, each shutter instant uses `--dof-samples` aperture views.
+Depth of field and motion blur render the frame several times, each sample at its own shutter instant and lens point, resolve visibility separately for each, then average in linear light before encoding the final image. One sample covers both effects, so their costs do not multiply. By default a frame samples adaptively: two independent sample streams alternate, and the frame stops once their disagreement puts the 99th-percentile pixel error below the `--quality` target, so frames with little blur finish in a few samples and fast motion takes more. `--samples` fixes the count instead. Reconstructed splat colours are treated as sRGB; transparent outputs use premultiplied linear colour during averaging.
 
 ### Device Selection for SOG Compression
 

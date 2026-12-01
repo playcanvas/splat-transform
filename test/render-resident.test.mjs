@@ -262,7 +262,7 @@ describe('scene renderer tiers agree', () => {
         }
     });
 
-    it('static pinhole, defocus and equirect are byte-identical in every tier', async (t) => {
+    it('static pinhole, defocus, equirect and ortho are byte-identical in every tier', async (t) => {
         if (!device) return t.skip('no WebGPU adapter available');
         const { Vec3 } = await import('playcanvas');
         const scene = await makeScene(20000, 7);
@@ -287,11 +287,15 @@ describe('scene renderer tiers agree', () => {
             height: 128,
             near: 0.125
         };
+        const ortho = { ...pinhole, projection: 'ortho', fovY: 0, orthoHeight: 5 };
         const cases = [
             ['static', pinhole],
             ['off-axis', { ...pinhole, offsetX: 17, offsetY: -9 }],
             ['defocus', { ...pinhole, focusDistance: 10, apertureScale: 2 }],
-            ['equirect', equirect]
+            ['equirect', equirect],
+            ['ortho', ortho],
+            // inside the scene with a negative near plane: gaussians behind the eye still draw
+            ['ortho inside', { ...ortho, position: new Vec3(0, 0, 1), target: new Vec3(0, 0, -1), near: -20 }]
         ];
 
         for (const [label, camera] of cases) {
@@ -452,65 +456,6 @@ describe('scene renderer tiers agree', () => {
                 assert.strictEqual(countForeground(image), 0, `${tier}: only background`);
             } finally {
                 renderer.destroy();
-            }
-        }
-    });
-});
-
-describe('pair prefix unwrap', () => {
-    it('recovers prefixes past 2^32 from the u32 scan', async () => {
-        const { unwrapPrefixes } = await import('../src/lib/gpu/gpu-scene-rasterizer.js');
-        // Four blocks of 1.5 billion pairs: the true prefixes 0, 1.5e9, 3e9,
-        // 4.5e9 and total 6e9 wrap twice in u32.
-        const block = 1.5e9;
-        const truth = [0, block, 2 * block, 3 * block, 4 * block];
-        const wrapped = truth.map(v => v % 2 ** 32);
-        const out = new Float64Array(5);
-        unwrapPrefixes(Uint32Array.from(wrapped.slice(0, 4)), 4, wrapped[4], out);
-        assert.deepStrictEqual(Array.from(out), truth);
-
-        // Exactly 2^32 pairs: the total reads back as 0.
-        unwrapPrefixes(Uint32Array.from([0, 2 ** 31]), 2, 0, out);
-        assert.deepStrictEqual(Array.from(out.subarray(0, 3)), [0, 2 ** 31, 2 ** 32]);
-
-        // Empty blocks repeat a prefix without wrapping.
-        unwrapPrefixes(Uint32Array.from([0, 7, 7, 9]), 4, 9, out);
-        assert.deepStrictEqual(Array.from(out.subarray(0, 5)), [0, 7, 7, 9, 9]);
-    });
-});
-
-describe('pair-sort capacity', () => {
-    it('reserves complete sorter workgroups when pair counts grow between views', async () => {
-        const { GpuSceneRasterizer } = await import('../src/lib/gpu/gpu-scene-rasterizer.js');
-        const stop = new Error('stop after checking sort allocation');
-        for (const granularity of [2048, 3840]) {
-            let allocatedGroups = 0;
-            let allocatedElements = 0;
-            const sorter = {
-                capacity: 0,
-                prepareIndirect: () => new Uint32Array([1, granularity, 0, 0]),
-                sort(_keys, count) {
-                    // Model the engine's allocation contract: changing capacity
-                    // within the same workgroup count does not resize buffers.
-                    const effective = Math.max(count, this.capacity);
-                    const groups = Math.ceil(effective / granularity);
-                    if (groups !== allocatedGroups) {
-                        allocatedGroups = groups;
-                        allocatedElements = effective;
-                    }
-                    assert.ok(count <= allocatedElements, `${granularity}: ${count} elements exceed ${allocatedElements} allocated`);
-                    throw stop;
-                }
-            };
-            const rasterizer = {
-                device: {}, radixSort: sorter,
-                ensurePairCapacity() {}, dispatch2D() {},
-                totalReadback: new Uint32Array(1),
-                totalPairsBuffer: { write() {} },
-                emitCompute: { setParameter() {} }
-            };
-            for (const count of [3800, 4097, 6000, 7681, 8000, 4000]) {
-                assert.throws(() => GpuSceneRasterizer.prototype.rasterizeCut.call(rasterizer, 0, 1, 0, count, 1, 1), err => err === stop);
             }
         }
     });

@@ -197,6 +197,7 @@ const cliOptionsConfig = {
     'seed-pos': { type: 'string', default: '' },
     'collision-mesh': { type: 'string' },
     projection: { type: 'string' },
+    'ortho-height': { type: 'string' },
     'camera-pos': { type: 'string' },
     'camera-target': { type: 'string' },
     'camera-up': { type: 'string' },
@@ -206,6 +207,7 @@ const cliOptionsConfig = {
     'aa-filter-size': { type: 'string' },
     background: { type: 'string' },
     'f-stop': { type: 'string' },
+    // removed: rejected with a pointer to --samples
     'dof-samples': { type: 'string' },
     'focus-distance': { type: 'string' },
     'sensor-size': { type: 'string' },
@@ -214,6 +216,9 @@ const cliOptionsConfig = {
     'camera-up-end': { type: 'string' },
     shutter: { type: 'string' },
     'motion-samples': { type: 'string' },
+    samples: { type: 'string' },
+    quality: { type: 'string' },
+    'max-samples': { type: 'string' },
     'camera-track': { type: 'string' },
     frames: { type: 'string' },
 
@@ -520,12 +525,16 @@ const parseArguments = async () => {
     const sogBlind = blindValues?.[0] === 'none' ? [] : blindValues?.map(parseSogBlind);
 
     // Image render options (apply when output is .webp).
-    let renderProjection: 'pinhole' | 'equirect' | undefined;
+    let renderProjection: 'pinhole' | 'equirect' | 'ortho' | undefined;
     if (v.projection !== undefined) {
-        if (v.projection !== 'pinhole' && v.projection !== 'equirect') {
-            throw new Error(`Invalid --projection value: ${v.projection}. Must be 'pinhole' or 'equirect'.`);
+        if (v.projection !== 'pinhole' && v.projection !== 'equirect' && v.projection !== 'ortho') {
+            throw new Error(`Invalid --projection value: ${v.projection}. Must be 'pinhole', 'equirect' or 'ortho'.`);
         }
         renderProjection = v.projection;
+    }
+    const renderOrthoHeight = v['ortho-height'] !== undefined ? parseNumber(v['ortho-height'], 0) : undefined;
+    if (renderOrthoHeight !== undefined && renderOrthoHeight <= 0) {
+        throw new Error(`Invalid --ortho-height value: ${v['ortho-height']}. Must be > 0.`);
     }
     let renderCameraPosition: { x: number; y: number; z: number } | undefined;
     if (v['camera-pos'] !== undefined) {
@@ -563,9 +572,33 @@ const parseArguments = async () => {
     if (renderFStop !== undefined && renderFStop <= 0) {
         throw new Error(`Invalid --f-stop value: ${v['f-stop']}. Must be > 0.`);
     }
-    const renderDofSamples = v['dof-samples'] !== undefined ? parseInteger(v['dof-samples']) : undefined;
-    if (renderDofSamples !== undefined && renderDofSamples < 1) {
-        throw new Error(`Invalid --dof-samples value: ${v['dof-samples']}. Must be >= 1.`);
+    for (const removed of ['dof-samples', 'motion-samples'] as const) {
+        if (v[removed] !== undefined) {
+            throw new Error(
+                `--${removed} has been removed: one sample now covers both the shutter and the lens. Use --samples <n> for an exact count, or --quality draft|normal|high (the default, adaptive).`
+            );
+        }
+    }
+    const renderSamples = v.samples !== undefined ? parseInteger(v.samples) : undefined;
+    if (renderSamples !== undefined && renderSamples < 1) {
+        throw new Error(`Invalid --samples value: ${v.samples}. Must be >= 1.`);
+    }
+    let renderQuality: 'draft' | 'normal' | 'high' | number | undefined;
+    if (v.quality !== undefined) {
+        if (v.quality === 'draft' || v.quality === 'normal' || v.quality === 'high') {
+            renderQuality = v.quality;
+        } else {
+            renderQuality = parseNumber(v.quality, 0);
+            if (!(renderQuality > 0)) {
+                throw new Error(
+                    `Invalid --quality value: ${v.quality}. Must be draft, normal, high or a positive error in levels.`
+                );
+            }
+        }
+    }
+    const renderMaxSamples = v['max-samples'] !== undefined ? parseInteger(v['max-samples']) : undefined;
+    if (renderMaxSamples !== undefined && renderMaxSamples < 1) {
+        throw new Error(`Invalid --max-samples value: ${v['max-samples']}. Must be >= 1.`);
     }
     const renderFocusDistance = v['focus-distance'] !== undefined ? parseNumber(v['focus-distance'], 0) : undefined;
     if (renderFocusDistance !== undefined && renderFocusDistance <= 0) {
@@ -593,10 +626,6 @@ const parseArguments = async () => {
     const renderShutter = v.shutter !== undefined ? parseNumber(v.shutter) : undefined;
     if (renderShutter !== undefined && (renderShutter < 0 || renderShutter > 1)) {
         throw new Error(`Invalid --shutter value: ${v.shutter}. Must be in [0, 1].`);
-    }
-    const renderMotionSamples = v['motion-samples'] !== undefined ? parseInteger(v['motion-samples']) : undefined;
-    if (renderMotionSamples !== undefined && renderMotionSamples < 1) {
-        throw new Error(`Invalid --motion-samples value: ${v['motion-samples']}. Must be >= 1.`);
     }
     const webpEffort = v['webp-effort'] !== undefined ? parseInteger(v['webp-effort']) : undefined;
     if (webpEffort !== undefined && (webpEffort < 0 || webpEffort > 9)) {
@@ -697,6 +726,7 @@ const parseArguments = async () => {
         navSeed,
         collisionMesh,
         renderProjection,
+        renderOrthoHeight,
         renderCameraPosition,
         renderLookAt,
         renderUp,
@@ -706,14 +736,15 @@ const parseArguments = async () => {
         renderNear,
         renderBackground,
         renderFStop,
-        renderDofSamples,
         renderFocusDistance,
         renderSensorSize,
         renderCameraEndPosition,
         renderLookAtEnd,
         renderUpEnd,
         renderShutter,
-        renderMotionSamples,
+        renderSamples,
+        renderQuality,
+        renderMaxSamples,
         renderCameraTrack,
         renderFrames
     };
@@ -1044,9 +1075,11 @@ VOXEL OUTPUT (.voxel.json)
         --collision-mesh   [smooth|faces]   Generate collision mesh (.collision.glb). Default shape: smooth
 
 IMAGE OUTPUT (.webp) — lossless WebP rendered via GPU rasterizer
-        --projection       <pinhole|equirect>  Camera projection. Default: pinhole.
+        --projection       <pinhole|equirect|ortho>  Camera projection. Default: pinhole.
                                             equirect = 360°×180° panorama from --camera-pos; --camera-fov must be omitted;
                                             --resolution must be 2:1 (default 2048x1024).
+                                            ortho = orthographic view sized by --ortho-height; no depth of field.
+        --ortho-height     <n>              Half the image height in world units. Required with --projection ortho.
         --camera-pos       <x,y,z>          Camera position in world space. Default: 2,1,-2
         --camera-target    <x,y,z>          Camera target point. Default: 0,0,0
         --camera-up        <x,y,z>          World up vector. Default: 0,1,0
@@ -1062,8 +1095,6 @@ IMAGE OUTPUT (.webp) — lossless WebP rendered via GPU rasterizer
                                             smaller = more blur. Pinhole only. Default: disabled (no defocus).
         --focus-distance   <n>              Camera-space Z of the focus plane (world units). Default: distance to --camera-target.
                                             Pinhole only; only meaningful with --f-stop.
-        --dof-samples      <n>              Aperture samples per instant with --f-stop. Default: 32. More samples reduce
-                                            sampling artifacts at greater cost; multiplies --motion-samples when combined.
         --sensor-size      <n>              Vertical sensor height in world units. Gives --f-stop a physical meaning.
                                             Default: 0.024 (35mm full-frame, world units = meters). Scale to your world:
                                             world unit = decimeter → 0.24, world unit = millimeter → 24.
@@ -1075,9 +1106,13 @@ IMAGE OUTPUT (.webp) — lossless WebP rendered via GPU rasterizer
         --shutter          <0..1>           Fraction of the start→end segment averaged, centered on its midpoint. Default: 0.5.
                                             With --camera-track, fraction of the frame interval averaged around each frame.
                                             Default for tracks: off. 1.0 = full interval; 0.5 = 180° shutter.
-        --motion-samples   <n>              Renders averaged per motion-blurred frame, at evenly spaced instants across
-                                            the shutter. Cost is N× a single render; too few show as discrete copies
-                                            where the motion between instants exceeds a couple of pixels. Default: 16.
+        --quality          <draft|normal|high|n>  Adaptive sampling for depth of field and motion blur: render samples
+                                            (each at its own shutter instant and lens point) until the estimated
+                                            99th-percentile pixel error falls to 2, 1 or 0.5 output levels, or n levels.
+                                            Default: normal. A frame with little blur stops early, a fast pan keeps going.
+        --samples          <n>              Render exactly n samples per blurred frame instead (stratified instants,
+                                            evenly spread lens points); the output is the same on every run.
+        --max-samples      <n>              Most samples an adaptive frame renders. Default: 512.
         --camera-track     <path>           Render a camera animation as a frame sequence: a supersplat editor project
                                             (.ssproj directory or its document.json), a viewer settings.json with
                                             animTracks, or a JSON { frameRate, frames: [{ position, target, fov, up }] }.

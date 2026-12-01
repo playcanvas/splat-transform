@@ -104,8 +104,11 @@ type Options = {
     /** When set, a collision mesh (.collision.glb) is generated alongside the voxel output. `true` is equivalent to `smooth`. */
     collisionMesh?: boolean | CollisionMeshShape;
 
-    /** Camera projection for image output: `'pinhole'` (default) or `'equirect'` (360°×180° panorama). */
-    renderProjection?: 'pinhole' | 'equirect';
+    /** Camera projection for image output: `'pinhole'` (default), `'equirect'` (360°×180° panorama) or `'ortho'`. */
+    renderProjection?: 'pinhole' | 'equirect' | 'ortho';
+
+    /** Half the image height in world units for `renderProjection: 'ortho'`. */
+    renderOrthoHeight?: number;
 
     /** Camera position (world space) for image output. Default: (2, 1, -2). */
     renderCameraPosition?: { x: number; y: number; z: number };
@@ -137,9 +140,6 @@ type Options = {
      * stronger blur. Defaults to disabled. Pinhole projection only.
      */
     renderFStop?: number;
-
-    /** Circular-aperture samples per instant for image depth of field. Default: 32; only used with renderFStop. */
-    renderDofSamples?: number;
 
     /**
      * Camera-space Z of the focus plane in world units for image output.
@@ -189,11 +189,21 @@ type Options = {
     renderShutter?: number;
 
     /**
-     * Renders averaged per motion-blurred frame, at evenly spaced instants
-     * across the shutter; cost is N× a single render. Default: `16`. No
-     * effect without motion blur.
+     * Renders averaged per frame under motion blur and/or depth of field,
+     * each at its own shutter instant and lens point. Exactly this many when
+     * set; otherwise frames sample adaptively to `renderQuality`.
      */
-    renderMotionSamples?: number;
+    renderSamples?: number;
+
+    /**
+     * Adaptive sampling target: `'draft'`, `'normal'` (default) or `'high'`
+     * (2, 1 or 0.5 output levels of estimated 99th-percentile pixel error),
+     * or the error in levels. Ignored with `renderSamples`.
+     */
+    renderQuality?: 'draft' | 'normal' | 'high' | number;
+
+    /** Most samples an adaptive frame renders. Default: 512. */
+    renderMaxSamples?: number;
 
     /**
      * Camera animation to render as a frame sequence (see `loadCameraTrack`).

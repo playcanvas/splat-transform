@@ -16,12 +16,17 @@ const project = (camera, point) => {
 };
 
 describe('aperture cameras', () => {
-    it('rejects invalid sample counts and equirect aperture sampling before creating a device', async () => {
+    it('rejects invalid sampling settings and ortho depth of field before creating a device', async () => {
         const options = { createDevice: () => assert.fail('validation must run before device creation') };
-        for (const dofSamples of [0, -1, 1.5, NaN, Infinity]) {
-            await assert.rejects(writeImage({ ...options, fStop: 1, dofSamples }, null), /dof-samples must be a positive integer/);
+        for (const samples of [0, -1, 1.5, NaN, Infinity]) {
+            await assert.rejects(writeImage({ ...options, fStop: 1, samples }, null), /samples must be a positive integer/);
+            await assert.rejects(writeImage({ ...options, fStop: 1, maxSamples: samples }, null), /max-samples must be a positive integer/);
         }
-        await assert.rejects(writeImage({ ...options, projection: 'equirect', dofSamples: 32 }, null), /dof-samples is not valid/);
+        for (const quality of ['best', 0, -1, NaN]) {
+            await assert.rejects(writeImage({ ...options, fStop: 1, quality }, null), /Invalid sampling quality/);
+        }
+        await assert.rejects(writeImage({ ...options, projection: 'ortho', orthoHeight: 1, fStop: 2 }, null), /not valid with --projection ortho/);
+        await assert.rejects(writeImage({ ...options, projection: 'ortho' }, null), /positive --ortho-height/);
     });
 
     const camera = {

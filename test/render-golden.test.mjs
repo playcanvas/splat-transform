@@ -112,7 +112,7 @@ describe('Render goldens', { skip }, () => {
 });
 
 describe('Render options', { skip }, () => {
-    it('defaults to 32 aperture samples and one sample matches a pinhole render', async () => {
+    it('samples depth of field adaptively by default; one sample matches a pinhole render', async () => {
         const args = CASES[0].args;
         const render = async (name, extra) => {
             const path = join(tmpdir(), `aperture-${name}-${process.pid}.webp`);
@@ -122,17 +122,25 @@ describe('Render options', { skip }, () => {
         };
         const dof = ['--f-stop', '1', '--sensor-size', '0.5'];
         const defaults = await render('default', dof);
-        assert.deepStrictEqual(defaults, await render('explicit', [...dof, '--dof-samples', '32']));
+        assert.deepStrictEqual(defaults, await render('again', dof), 'adaptive sampling is deterministic');
+        assert.deepStrictEqual(defaults, await render('explicit', [...dof, '--quality', 'normal']));
         const pinhole = await render('pinhole', []);
-        assert.deepStrictEqual(pinhole, await render('single', [...dof, '--dof-samples', '1']));
+        assert.deepStrictEqual(pinhole, await render('single', [...dof, '--samples', '1']));
         assert.notDeepStrictEqual(defaults, pinhole);
-        const motion = ['--camera-pos-end', '1,5,-8', '--motion-samples', '2'];
-        const motionImage = await render('motion', motion);
-        assert.deepStrictEqual(motionImage, await render('motion-single', [...motion, ...dof, '--dof-samples', '1']));
-        assert.notDeepStrictEqual(motionImage, await render('motion-dof', [...motion, ...dof, '--dof-samples', '4']));
+        const motion = ['--camera-pos-end', '1,5,-8', '--samples', '4'];
+        assert.notDeepStrictEqual(await render('motion', motion), await render('motion-dof', [...motion, ...dof]));
     });
 
-    it('defaults to 16 motion samples and a half-interval shutter', async () => {
+    it('rejects the removed per-effect sample counts with a pointer to --samples', async () => {
+        for (const flag of ['--dof-samples', '--motion-samples']) {
+            const path = join(tmpdir(), `removed-${process.pid}.webp`);
+            const result = await runCli([...CASES[0].args, '--f-stop', '1', flag, '8', path, '-w', '-q']);
+            assert.notStrictEqual(result.code, 0, `${flag} must fail`);
+            assert.match(result.stderr + result.stdout, /--samples/);
+        }
+    });
+
+    it('motion blur defaults to adaptive sampling over a half-interval shutter', async () => {
         const args = [...CASES[0].args, '--camera-pos-end', '1,0,3'];
         const render = async (name, extra) => {
             const path = join(tmpdir(), `motion-default-${name}-${process.pid}.webp`);
@@ -141,8 +149,8 @@ describe('Render options', { skip }, () => {
             return (await decodeRgba(await readFile(path))).rgba;
         };
         const defaults = await render('default', []);
-        assert.deepStrictEqual(defaults, await render('explicit', ['--motion-samples', '16', '--shutter', '0.5']));
-        assert.notDeepStrictEqual(defaults, await render('single', ['--motion-samples', '1']));
+        assert.deepStrictEqual(defaults, await render('explicit', ['--quality', 'normal', '--shutter', '0.5']));
+        assert.notDeepStrictEqual(defaults, await render('single', ['--samples', '1']));
         assert.notDeepStrictEqual(defaults, await render('full', ['--shutter', '1']));
     });
 

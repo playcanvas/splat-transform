@@ -2,7 +2,7 @@
  * 3D world-space covariance Σ = M·Mᵀ where M = R·diag(scale), then
  * rotated into camera space via V·Σ·Vᵀ.
  *
- * Reads:   r00..r22 (world rotation), lsX, lsY, lsZ (log scales),
+ * Reads:   r00..r22 (world linear map of the gaussian's unit axes), sx, sy, sz (linear scales),
  *          uniforms.rightX/Y/Z, uniforms.downX/Y/Z, uniforms.forwardX/Y/Z
  *          (camera basis rows = view-rotation matrix V)
  * Defines: c00, c01, c02, c11, c12, c22 (camera-space 3D covariance,
@@ -12,10 +12,6 @@
  * to derive the 2D screen-space covariance via cov2D = J · cov3D · Jᵀ.
  */
 const covariance3D = /* wgsl */ `
-    let sx = exp(lsX);
-    let sy = exp(lsY);
-    let sz = exp(lsZ);
-
     let m00 = r00 * sx; let m01 = r01 * sy; let m02 = r02 * sz;
     let m10 = r10 * sx; let m11 = r11 * sy; let m12 = r12 * sz;
     let m20 = r20 * sx; let m21 = r21 * sy; let m22 = r22 * sz;

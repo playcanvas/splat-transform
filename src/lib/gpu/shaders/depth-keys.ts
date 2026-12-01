@@ -1,32 +1,37 @@
 /**
- * Depth sort keys for the scene rasterizer: one thread per gaussian, reading
- * its centre from the resident position layer and writing a u32 key whose
- * unsigned order is the front-to-back order of the streamed-cpu tier's CPU sort.
+ * Depth sort keys for the scene rasterizer: dispatched once per input part,
+ * one thread per gaussian, reading its centre through the input contract
+ * (`inputCenter`) and writing a u32 key at its global index
+ * `partBase + j`, whose unsigned order is the front-to-back order of the
+ * streamed-cpu tier's CPU sort.
  *
- * - pinhole: camera-space depth `forward · (p − eye)`;
+ * - pinhole and ortho: camera-space depth `forward · (p − eye)`;
  * - equirect: radial distance squared (monotone in the distance).
  *
- * Gaussians the project shader will invalidate (behind the near plane, or
- * with a NaN position) get the largest key and sort
- * to the tail; the visible ones are counted into `visibleCount`, so a caller
- * streaming attributes in sorted order can stop at the last visible one. The
- * near tests are the project shader's, so the two agree. A stable radix
- * sort over these keys with identity payload breaks ties by row index,
- * exactly as the CPU sort does.
+ * Gaussians the project shader will invalidate (dropped by the input,
+ * behind the near plane, or with a NaN position) get the largest key and
+ * sort to the tail; the visible ones are counted into `visibleCount`, so a
+ * caller streaming attributes in sorted order can stop at the last visible
+ * one. The near tests are the project shader's, so the two agree. A stable
+ * radix sort over these keys with identity payload breaks ties by global
+ * index, exactly as the CPU sort does by row.
  *
- * Bindings: 0 uniforms; 1 position (read), 3 floats per gaussian;
- * 2 sortKeys (read_write), one key per gaussian; 3 visibleCount
- * (read_write), a single u32 the caller zeroes before the dispatch.
+ * Bindings: 0 uniforms; 1 sortKeys (read_write), one key per gaussian;
+ * 2 visibleCount (read_write), a single u32 the caller zeroes before the
+ * first part; the input's bindings from 3.
  *
+ * @param inputWgsl - The input's WGSL, its bindings starting at binding 3.
  * @returns WGSL source.
  */
-const depthKeysWgsl = (): string => /* wgsl */ `
+const depthKeysWgsl = (inputWgsl: string): string => /* wgsl */ `
 #include "uniformsStruct"
+#include "inputContract"
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
-@group(0) @binding(1) var<storage, read> position: array<f32>;
-@group(0) @binding(2) var<storage, read_write> sortKeys: array<u32>;
-@group(0) @binding(3) var<storage, read_write> visibleCount: atomic<u32>;
+@group(0) @binding(1) var<storage, read_write> sortKeys: array<u32>;
+@group(0) @binding(2) var<storage, read_write> visibleCount: atomic<u32>;
+
+${inputWgsl}
 
 var<workgroup> wgVisible: atomic<u32>;
 
@@ -46,12 +51,13 @@ fn main(
     if (lid.x == 0u) { atomicStore(&wgVisible, 0u); }
     workgroupBarrier();
 
-    let i = (wgId.y * numWg.x + wgId.x) * 64u + lid.x;
-    if (i < uniforms.numSplats) {
+    let j = (wgId.y * numWg.x + wgId.x) * 64u + lid.x;
+    if (j < uniforms.chunkSize) {
         // Same expressions as the project shader, so the two agree bit for bit.
-        let posX = position[i * 3u];
-        let posY = position[i * 3u + 1u];
-        let posZ = position[i * 3u + 2u];
+        let center = inputCenter(j);
+        let posX = center.x;
+        let posY = center.y;
+        let posZ = center.z;
         let wx = posX - uniforms.eyeX;
         let wy = posY - uniforms.eyeY;
         let wz = posZ - uniforms.eyeZ;
@@ -67,13 +73,16 @@ fn main(
         visible = cz > uniforms.near;
         depth = cz;
 #endif
+#ifdef SORT_RADIAL
+        depth = wx * wx + wy * wy + wz * wz;
+#endif
 
         var key = 0xFFFFFFFFu;
-        if (visible) {
+        if (visible && center.w > 0.0) {
             key = sortableKey(depth);
             atomicAdd(&wgVisible, 1u);
         }
-        sortKeys[i] = key;
+        sortKeys[uniforms.partBase + j] = key;
     }
 
     workgroupBarrier();

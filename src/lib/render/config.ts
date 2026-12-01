@@ -57,13 +57,6 @@ export const OPACITY_CAP = 0.99;
 export const MIN_ALPHA = 1.0 / 255.0;
 
 /**
- * Per-pixel transmittance early-out. Once `T` falls below this the pixel
- * stops accumulating; remaining ~0.01% of mass is discarded. INRIA
- * reference.
- */
-export const MIN_TRANSMITTANCE = 1e-4;
-
-/**
  * Floor on `½·trace² − det` before sqrt when deriving the projected
  * covariance's larger eigenvalue. Bounds the radius from below by
  * `ceil(3·sqrt(½·trace + sqrt(floor)))` ≈ 1 pixel. INRIA reference.
@@ -101,9 +94,8 @@ export const GAUSSIAN_FLOOR = Math.exp(-0.5 * SIGMA_CUTOFF * SIGMA_CUTOFF);
 export const FAR_PLANE_NEAR_FACTOR = 100;
 
 /**
- * Tile size in pixels for the rasterize workgroup. Must match the
- * WGSL shader's hard-coded `workgroup_size(16, 16, 1)`. Changing here
- * also requires updating the shader templates.
+ * Tile size in pixels: the workgroup of the per-pixel passes (gather,
+ * finalize, accumulate) and the unit groups are measured in.
  */
 export const TILE_SIZE = 16;
 
@@ -111,8 +103,8 @@ export const TILE_SIZE = 16;
  * Equirect projection pole-exclusion factor. The equirect Jacobian's
  * latitude derivative diverges as the splat approaches the zenith /
  * nadir (rxz → 0). We clamp `rxz` from below at `POLE_EPS · r` so the
- * Jacobian (and hence the projected covariance, screen-space radius,
- * and per-tile coverage) stays bounded for splats arbitrarily close to
+ * Jacobian (and hence the projected covariance and screen-space radius)
+ * stays bounded for splats arbitrarily close to
  * a pole. Splats *exactly* on the pole get a finite (but narrow) screen
  * footprint at a longitude determined by tiny numerical noise — in
  * practice this band is rarely visible because polar splats tend to be
@@ -121,27 +113,6 @@ export const TILE_SIZE = 16;
  * splats; 0.005 (~0.29°) is a reasonable balance.
  */
 export const POLE_EPS = 0.005;
-
-/**
- * Total GPU memory budget for ALL pair-sized buffers combined: the
- * tile-key and splat-value buffers the rasterizer owns (2× pairsCap × 4 B)
- * plus the four internal ping-pong buffers `ComputeRadixSort` allocates
- * (`_keys0`, `_keys1`, `_values0`, `_values1` — another 4× pairsCap × 4 B).
- * That's 6 × pairsCap × 4 B = `PAIR_BUFFER_TOTAL_BYTES_PER_ELEMENT × pairsCap`.
- *
- * The pairs cap is sized to keep this total under budget. The radix-sort
- * scratch is the dominant share; budgeting only the local buffers (as
- * earlier revisions did) under-counts actual GPU memory by ~3×.
- */
-export const PAIR_BUFFER_BUDGET_BYTES = 768 * 1024 * 1024;
-
-/**
- * Total bytes per pair *element* across all six pair-sized buffers
- * (4 B × 6 buffers). Used by the rasterizer's pairs-cap calculation
- * so the math reflects actual GPU memory consumed by the sort
- * pipeline.
- */
-export const PAIR_BUFFER_TOTAL_BYTES_PER_ELEMENT = 4 * 6;
 
 /**
  * Largest storage buffer one binding may reference, from the device's WebGPU

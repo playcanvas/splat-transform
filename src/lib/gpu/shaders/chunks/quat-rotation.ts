@@ -3,7 +3,7 @@
  *
  * Reads:   rotW, rotX, rotY, rotZ (raw input quat components from the
  *          splat decode)
- * Defines: r00..r22 (rotation matrix entries, row-major)
+ * Defines: rot00..rot22 (rotation matrix entries, row-major)
  * Returns: early via writeInvalid + return if the quaternion has zero
  *          length (degenerate splat)
  *
@@ -22,15 +22,15 @@ const quatRotation = /* wgsl */ `
     let xx = qx * qx; let yy = qy * qy; let zz = qz * qz;
     let xy = qx * qy; let xzq = qx * qz; let yz = qy * qz;
     let wxq = qw * qx; let wy_ = qw * qy; let wzq = qw * qz;
-    let r00 = 1.0 - 2.0 * (yy + zz);
-    let r01 = 2.0 * (xy - wzq);
-    let r02 = 2.0 * (xzq + wy_);
-    let r10 = 2.0 * (xy + wzq);
-    let r11 = 1.0 - 2.0 * (xx + zz);
-    let r12 = 2.0 * (yz - wxq);
-    let r20 = 2.0 * (xzq - wy_);
-    let r21 = 2.0 * (yz + wxq);
-    let r22 = 1.0 - 2.0 * (xx + yy);
+    let rot00 = 1.0 - 2.0 * (yy + zz);
+    let rot01 = 2.0 * (xy - wzq);
+    let rot02 = 2.0 * (xzq + wy_);
+    let rot10 = 2.0 * (xy + wzq);
+    let rot11 = 1.0 - 2.0 * (xx + zz);
+    let rot12 = 2.0 * (yz - wxq);
+    let rot20 = 2.0 * (xzq - wy_);
+    let rot21 = 2.0 * (yz + wxq);
+    let rot22 = 1.0 - 2.0 * (xx + yy);
 `;
 
 export { quatRotation };
