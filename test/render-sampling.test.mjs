@@ -331,13 +331,8 @@ describe('input transforms', () => {
         const matrix = `mat3x3<f32>(vec3<f32>(${m.slice(0, 3).map(f)}), vec3<f32>(${m.slice(3, 6).map(f)}), vec3<f32>(${m.slice(6, 9).map(f)}))`;
         const input = {
             wgsl: first => layerInputWgsl(first, 0, false)
-            .replace('fn inputCenter(', 'fn baseCenter(')
             .replace('fn inputGaussian(', 'fn baseGaussian(') + `
 const M: mat3x3<f32> = ${matrix};
-fn inputCenter(j: u32) -> vec4<f32> {
-    let c = baseCenter(j);
-    return vec4<f32>(M * c.xyz, c.w);
-}
 fn inputGaussian(j: u32) -> InputGaussian {
     var g = baseGaussian(j);
     g.center = M * g.center;

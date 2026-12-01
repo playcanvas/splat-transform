@@ -1,6 +1,5 @@
 import { constantsChunk } from './chunks/constants';
-import { quadCacheWords } from './quad-project';
-import type { QuadCachePrecision } from './quad-project';
+import { QUAD_CACHE_WORDS } from './quad-project';
 
 /** Quads per draw instance: one instance per splat costs too much per-instance overhead. */
 const QUADS_PER_INSTANCE = 128;
@@ -14,7 +13,7 @@ const QUADS_PER_INSTANCE = 128;
  * covariance, with the profile's floor at the cut-off, the over-unity core,
  * the opacity cap and the minimum alpha, and outputs premultiplied colour.
  * The pipeline blends it front to back into the transmittance form the
- * running state uses: rgb += src × T, T ×= 1 − alpha.
+ * finalize and accumulate passes read: rgb += src × T, T ×= 1 − alpha.
  *
  * The target holds the active group; `origin` places it in the image.
  *
@@ -29,11 +28,10 @@ const QUADS_PER_INSTANCE = 128;
  * GPU from the survivor count (see `quadArgsWgsl`), and the vertex stage
  * drops the quads past it in the last instance.
  *
- * @param precision - Cache record precision.
  * @param equirect - Draw the seam copies.
  * @returns WGSL source with `vertexMain` and `fragmentMain`.
  */
-const quadDrawWgsl = (precision: QuadCachePrecision, equirect: boolean) => /* wgsl */ `
+const quadDrawWgsl = (equirect: boolean) => /* wgsl */ `
 ${constantsChunk}
 
 struct QuadParams {
@@ -53,7 +51,7 @@ struct QuadParams {
 // the survivors the compaction counted, on the GPU: nothing reads it back
 @group(0) @binding(3) var<storage, read> survivors: array<u32>;
 
-const CACHE_WORDS: u32 = ${quadCacheWords(precision)}u;
+const CACHE_WORDS: u32 = ${QUAD_CACHE_WORDS}u;
 const COPIES: u32 = ${equirect ? 3 : 1}u;
 
 struct VertexOutput {
@@ -78,22 +76,10 @@ fn vertexMain(@location(0) corner: vec3<f32>, @builtin(instance_index) instance:
     let base = order[survivor] * CACHE_WORDS;
     let center = vec2<f32>(bitcast<f32>(cache[base]), bitcast<f32>(cache[base + 1u]));
     let conic = vec3<f32>(bitcast<f32>(cache[base + 2u]), bitcast<f32>(cache[base + 3u]), bitcast<f32>(cache[base + 4u]));
-${
-    precision === 'f32'
-        ? /* wgsl */ `
     let radius = bitcast<f32>(cache[base + 5u]);
     let core = bitcast<f32>(cache[base + 6u]);
     let alpha = bitcast<f32>(cache[base + 7u]);
-    let rgb = vec3<f32>(bitcast<f32>(cache[base + 8u]), bitcast<f32>(cache[base + 9u]), bitcast<f32>(cache[base + 10u]));`
-        : /* wgsl */ `
-    let radiusCore = unpack2x16float(cache[base + 5u]);
-    let radius = radiusCore.x;
-    let core = radiusCore.y;
-    let rg = unpack2x16float(cache[base + 6u]);
-    let ba = unpack2x16float(cache[base + 7u]);
-    let alpha = ba.y;
-    let rgb = vec3<f32>(rg, ba.x);`
-}
+    let rgb = vec3<f32>(bitcast<f32>(cache[base + 8u]), bitcast<f32>(cache[base + 9u]), bitcast<f32>(cache[base + 10u]));
 
     // The quad: the evaluated ellipse (inverse covariance A, B, C) at
     // SIGMA_CUTOFF along its principal axes. The minor axis comes from the
@@ -180,33 +166,6 @@ fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {
 `;
 
 /**
- * Copies the colour target (premultiplied colour, transmittance in alpha)
- * into the running state the accumulate and finalize passes read, in the
- * active group's pixel layout.
- *
- * @returns WGSL source for the gather compute shader.
- */
-const quadGatherWgsl = () => /* wgsl */ `
-#include "uniformsStruct"
-#include "constants"
-
-@group(0) @binding(0) var<uniform> uniforms: Uniforms;
-@group(0) @binding(1) var quadColor: texture_2d<f32>;
-@group(0) @binding(2) var<storage, read_write> runningState: array<vec4<f32>>;
-
-@compute @workgroup_size(TILE_SIZE, TILE_SIZE, 1)
-fn main(
-    @builtin(workgroup_id) wgId: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>
-) {
-    if (wgId.x >= uniforms.groupTilesX || wgId.y >= uniforms.groupTilesY) { return; }
-    let x = wgId.x * TILE_SIZE + lid.x;
-    let y = wgId.y * TILE_SIZE + lid.y;
-    runningState[y * uniforms.groupTilesX * TILE_SIZE + x] = textureLoad(quadColor, vec2<i32>(i32(x), i32(y)), 0);
-}
-`;
-
-/**
  * Turns the survivor count into the pass's GPU-driven arguments, so a pass
  * never waits on a readback: the indexed draw's instance count, and the
  * workgroup counts of the survivor sort's indirect dispatch slots. The slot
@@ -261,4 +220,4 @@ fn main() {
 }
 `;
 
-export { quadArgsWgsl, quadDrawWgsl, quadGatherWgsl, QUADS_PER_INSTANCE };
+export { quadArgsWgsl, quadDrawWgsl, QUADS_PER_INSTANCE };

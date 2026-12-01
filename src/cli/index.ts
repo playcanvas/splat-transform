@@ -579,27 +579,13 @@ const parseArguments = async () => {
             );
         }
     }
+    // the sample count, quality and cap are range-checked by writeImage, before it starts
     const renderSamples = v.samples !== undefined ? parseInteger(v.samples) : undefined;
-    if (renderSamples !== undefined && renderSamples < 1) {
-        throw new Error(`Invalid --samples value: ${v.samples}. Must be >= 1.`);
-    }
-    let renderQuality: 'draft' | 'normal' | 'high' | number | undefined;
-    if (v.quality !== undefined) {
-        if (v.quality === 'draft' || v.quality === 'normal' || v.quality === 'high') {
-            renderQuality = v.quality;
-        } else {
-            renderQuality = parseNumber(v.quality, 0);
-            if (!(renderQuality > 0)) {
-                throw new Error(
-                    `Invalid --quality value: ${v.quality}. Must be draft, normal, high or a positive error in levels.`
-                );
-            }
-        }
-    }
+    const renderQuality =
+        v.quality === undefined || Number.isNaN(Number(v.quality))
+            ? (v.quality as 'draft' | 'normal' | 'high' | undefined)
+            : Number(v.quality);
     const renderMaxSamples = v['max-samples'] !== undefined ? parseInteger(v['max-samples']) : undefined;
-    if (renderMaxSamples !== undefined && renderMaxSamples < 1) {
-        throw new Error(`Invalid --max-samples value: ${v['max-samples']}. Must be >= 1.`);
-    }
     const renderFocusDistance = v['focus-distance'] !== undefined ? parseNumber(v['focus-distance'], 0) : undefined;
     if (renderFocusDistance !== undefined && renderFocusDistance <= 0) {
         throw new Error(`Invalid --focus-distance value: ${v['focus-distance']}. Must be > 0.`);

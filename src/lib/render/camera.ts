@@ -222,30 +222,11 @@ const aperturePoints = (samples: number): Float64Array => {
     return points;
 };
 
-/**
- * Sample a circular lens with parallel, off-axis pinhole views. Projection
- * shifts keep every point on the focus plane at the same image position.
- *
- * @param camera - Pinhole camera with a positive focusDistance.
- * @param radius - Lens radius in scene units.
- * @param samples - Positive number of equally weighted aperture samples.
- * @returns Views to composite separately and average in floating point.
- * @ignore
- */
-const buildApertureCameras = (camera: RenderCamera, radius: number, samples: number): RenderCamera[] => {
-    const basis = buildCameraBasis(camera);
-    const points = aperturePoints(samples);
-    return Array.from({ length: samples }, (_, i) =>
-        lensCamera(camera, radius, points[i * 2], points[i * 2 + 1], basis)
-    );
-};
-
 export {
     type Projection,
     type RenderCamera,
     type CameraBasis,
     aperturePoints,
     buildCameraBasis,
-    buildApertureCameras,
     lensCamera
 };

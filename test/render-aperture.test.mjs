@@ -3,8 +3,14 @@ import { describe, it } from 'node:test';
 
 import { Vec3 } from 'playcanvas';
 
-import { buildApertureCameras, buildCameraBasis } from '../src/lib/render/camera.js';
+import { aperturePoints, buildCameraBasis, lensCamera } from '../src/lib/render/camera.js';
 import { writeImage } from '../src/lib/writers/write-image.js';
+
+// the lens views a fixed lens-only frame renders (see sampling.ts)
+const buildApertureCameras = (camera, radius, samples) => {
+    const points = aperturePoints(samples);
+    return Array.from({ length: samples }, (_, i) => lensCamera(camera, radius, points[i * 2], points[i * 2 + 1]));
+};
 
 const project = (camera, point) => {
     const b = buildCameraBasis(camera);

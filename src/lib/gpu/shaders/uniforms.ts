@@ -2,8 +2,8 @@ import { UNIFORMTYPE_FLOAT, UNIFORMTYPE_UINT, UniformFormat } from 'playcanvas';
 
 /**
  * Shared WGSL declaration of the `struct Uniforms` block consumed by
- * every per-render compute shader (project, prefix-sum, emit-pairs,
- * init-tile-offsets, find-boundaries, rasterize-binned, finalize). The
+ * every per-render compute shader (depth keys, project, compaction and
+ * the per-pixel passes: finalize, accumulate, resolve, error). The
  * matching JS layout produced by {@link uniformFormatEntries} sits
  * immediately below — when one changes the other must change in
  * lock-step. The pad fields keep f32 triples 16-byte aligned per
@@ -25,9 +25,8 @@ struct Uniforms {
     focusDistance: f32, apertureScale: f32, offsetX: f32, offsetY: f32,
     imageWidth: u32, imageHeight: u32, _p5: u32, chunkSize: u32,
     groupPixelMinX: u32, groupPixelMinY: u32, groupPixelMaxX: u32, groupPixelMaxY: u32,
-    groupTilesX: u32, groupTilesY: u32, groupPixelOriginX: u32, groupPixelOriginY: u32,
+    groupTilesX: u32, groupTilesY: u32, numSplats: u32, countA: u32,
     bgR: f32, bgG: f32, bgB: f32, bgA: f32,
-    numSplats: u32, rangeStart: u32, emitBase: u32, countA: u32,
     countB: u32, sampleTarget: u32, partBase: u32, _p9: u32,
 }
 `;
@@ -77,19 +76,15 @@ const uniformFormatEntries = (): UniformFormat[] => [
     new UniformFormat('groupPixelMaxY', UNIFORMTYPE_UINT),
     new UniformFormat('groupTilesX', UNIFORMTYPE_UINT),
     new UniformFormat('groupTilesY', UNIFORMTYPE_UINT),
-    new UniformFormat('groupPixelOriginX', UNIFORMTYPE_UINT),
-    new UniformFormat('groupPixelOriginY', UNIFORMTYPE_UINT),
+    // Scene size.
+    new UniformFormat('numSplats', UNIFORMTYPE_UINT),
+    // Samples held by the two accumulators of a multi-sample frame, and the
+    // one the current sample adds to (see accumulate.ts).
+    new UniformFormat('countA', UNIFORMTYPE_UINT),
     new UniformFormat('bgR', UNIFORMTYPE_FLOAT),
     new UniformFormat('bgG', UNIFORMTYPE_FLOAT),
     new UniformFormat('bgB', UNIFORMTYPE_FLOAT),
     new UniformFormat('bgA', UNIFORMTYPE_FLOAT),
-    // Scene size, and the splat / pair offsets of the range being emitted.
-    new UniformFormat('numSplats', UNIFORMTYPE_UINT),
-    new UniformFormat('rangeStart', UNIFORMTYPE_UINT),
-    new UniformFormat('emitBase', UNIFORMTYPE_UINT),
-    // Samples held by the two accumulators of a multi-sample frame, and the
-    // one the current sample adds to (see accumulate.ts).
-    new UniformFormat('countA', UNIFORMTYPE_UINT),
     new UniformFormat('countB', UNIFORMTYPE_UINT),
     new UniformFormat('sampleTarget', UNIFORMTYPE_UINT),
     // Global index of the first gaussian of the input part being keyed or

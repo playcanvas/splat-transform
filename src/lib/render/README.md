@@ -17,11 +17,11 @@ Two renderers share one rasterizer:
 
 A pass on the resident tier (or `GaussianRenderer`), per group and sample (`gpu/gpu-scene-rasterizer.ts`):
 
-1. **Project**, one dispatch per input part (`shaders/quad-project.ts`): each gaussian's 2D covariance (projection Jacobian, screen filter or anti-aliasing compensation, over-unity core, optional defocus dilation, size clamp), culled against the group. Every gaussian writes a depth key at its global index (`partBase + j`), the sentinel if dropped; a survivor also writes a cache record there: screen centre, inverse covariance, bounding radius, core, opacity and colour (44 B; 32 B with `cache: 'f16'`). Keys are camera z for pinhole and ortho, squared distance for equirect, with the depth-key pass's expressions.
+1. **Project**, one dispatch per input part (`shaders/quad-project.ts`): each gaussian's 2D covariance (projection Jacobian, screen filter or anti-aliasing compensation, over-unity core, optional defocus dilation, size clamp), culled against the group. Every gaussian writes a depth key at its global index (`partBase + j`), the sentinel if dropped; a survivor also writes a cache record there: screen centre, inverse covariance, bounding radius, core, opacity and colour (44 B). Keys are camera z for pinhole and ortho, squared distance for equirect, with the depth-key pass's expressions.
 2. **Compact** (`shaders/quad-compact.ts`): count the live keys per block of 256, scan the counts in one workgroup, then write each survivor's key and index at its block offset plus its rank. Survivors stay in index order, so the result never depends on thread scheduling.
 3. **Sort** the survivors: all 32 key bits, stable, so depth ties break by index exactly as the CPU sort does by row.
 4. **Draw** (`shaders/quad-draw.ts`): one instanced draw, a quad per survivor in depth order, into an RGBA32F colour target (RGBA16F where the device lacks `float32-blendable`). The quad spans the evaluated ellipse at 3σ, its axes taken from the inverse covariance with margins for its rounding; the fragment evaluates the gaussian at the pixel centre from its offset and the inverse covariance, exactly as the tile rasterizer did, and the blend composites front to back in transmittance form (rgb += colour × α × T, T ×= 1 − α). Equirect draws each gaussian three times, shifted by ±the image width, and a pixel keeps only its nearest copy, so footprints wrap across the ±180° seam.
-5. **Gather** the target into the running state → finalize (one view) or accumulate (several), read back.
+5. **Finalize** the target (one view) or **accumulate** it (several), read back.
 
 Images over 4096² (or the device's texture size) render as a grid of groups, equirect as full-width strips; each group repeats the pass and, when streaming, the gathers. The survivor count never leaves the GPU: a one-thread pass turns it into the sort's indirect dispatch and the draw's instance count.
 
@@ -42,11 +42,11 @@ Until 2026-11-30 the same contract fed a compute rasterizer: depth keys and a so
 | working memory, church | 150–176 B/g | 85 B/g  |
 | working memory, Bowes  | 120 B/g     | 72 B/g  |
 
-Times are medians of five renders including readback; working memory is the device's allocation beyond the layers, divided by the gaussian count, so it includes the image-sized buffers. Per gaussian the quad path holds 68 B (56 B at f16): the cache record, a depth key, the packed key and index, and the sort's three ping-pong buffers. The f16 cache saves 12 B per gaussian and agrees with the f32 one within a level, differing by one on 2–5% of pixels; its speed was within noise of f32.
+Times are medians of five renders including readback; working memory is the device's allocation beyond the layers, divided by the gaussian count, so it includes the image-sized buffers. Per gaussian the quad path holds 68 B: the cache record, a depth key, the packed key and index, and the sort's three ping-pong buffers.
 
 ### GPU input
 
-Both renderers read gaussians through one contract (`gpu/gaussian-input.ts`): the input supplies WGSL that declares its bindings and defines `inputCenter(j)`, `inputGaussian(j)` (centre, rotation, linear scale, opacity, validity, anti-aliasing flag) and `inputColor(j, dir)` (colour seen along a view direction, so SH evaluation and any per-gaussian colour edit belong to the input). The input is split into parts that share the shader but bind their own resources, one depth-key and one project compute each. `SceneRenderer` uses the built-in layer input (`shaders/chunks/layer-input.ts`) over its uploaded layers; `GaussianRenderer` binds whatever the caller provides, one part per editor layer for example, and allocates only the per-gaussian working buffers (68 B per gaussian, 56 B with the f16 cache).
+Both renderers read gaussians through one contract (`gpu/gaussian-input.ts`): the input supplies WGSL that declares its bindings and defines `inputGaussian(j)` (centre, rotation, linear scale, opacity, validity, anti-aliasing flag) and `inputColor(j, dir)` (colour seen along a view direction, so SH evaluation and any per-gaussian colour edit belong to the input). The input is split into parts that share the shader but bind their own resources, one project compute each. The streamed tier's depth keys read the resident position layer directly. `SceneRenderer` uses the built-in layer input (`shaders/chunks/layer-input.ts`) over its uploaded layers; `GaussianRenderer` binds whatever the caller provides, one part per editor layer for example, and allocates only the per-gaussian working buffers (68 B per gaussian).
 
 ### Projections
 
@@ -101,7 +101,7 @@ The streamed tiers agree with the resident one: byte-identical with the GPU sort
 - Only LOD 0 renders. A multi-LOD source should be viewed through `selectLod` upstream, which the CLI does for single-scene outputs.
 - Equirect groups are never split along X, so the panorama width is capped by the device's texture size (8192 on the WebGPU baseline) and, on a 128 MiB baseline binding, near 4096.
 - The draw is a raw WGSL shader with a bind group built from `device.emptyBindGroup`'s constructor, because the engine exports neither `BindGroup` nor a way to process shaders without an application.
-- A multi-sample frame holds two group-sized f32 accumulators (16 B per pixel each) besides the running state.
+- A multi-sample frame holds two group-sized f32 accumulators (16 B per pixel each) besides the colour target.
 - Every sample repeats the projection and sort, though within one camera-only shutter the order barely changes.
 - Motion blur samples the camera only; gaussians that move within the shutter are drawn where they are at the frame's time.
 

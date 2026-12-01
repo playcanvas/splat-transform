@@ -12,6 +12,9 @@
  * the full mass as true opacity where the legacy merge capped it at 1.
  */
 
+// the PRNG for the edge cost's MC samples (seed 0 matches legacy)
+import { mulberry32 } from '../utils/random';
+
 const LOG2PI = Math.log(2 * Math.PI);
 
 /** Covariance diagonal regularizer, matching legacy EPS_COV. */
@@ -22,17 +25,6 @@ const logAddExp = (a: number, b: number) => {
     if (b === -Infinity) return a;
     const m = Math.max(a, b);
     return m + Math.log(Math.exp(a - m) + Math.exp(b - m));
-};
-
-// ---------- PRNG (MC samples for the edge cost; seed 0 matches legacy) ----------
-
-const mulberry32 = (seed: number) => {
-    return () => {
-        let t = (seed += 0x6d2b79f5);
-        t = Math.imul(t ^ (t >>> 15), t | 1);
-        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
 };
 
 const makeGaussianSamples = (n: number, seed: number): Float64Array[] => {

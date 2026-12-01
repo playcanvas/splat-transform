@@ -31,7 +31,7 @@ const accumulateWgsl = () => /* wgsl */ `
 #include "constants"
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
-@group(0) @binding(1) var<storage, read> runningState: array<vec4<f32>>;
+@group(0) @binding(1) var quadColor: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read_write> accumA: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> accumB: array<vec4<f32>>;
 
@@ -42,14 +42,8 @@ fn main(
     @builtin(workgroup_id) wgId: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-    if (wgId.x >= uniforms.groupTilesX || wgId.y >= uniforms.groupTilesY) { return; }
-
-    let localPixelX = wgId.x * TILE_SIZE + lid.x;
-    let localPixelY = wgId.y * TILE_SIZE + lid.y;
-    let groupPixelW = uniforms.groupTilesX * TILE_SIZE;
-
-    let pixelIdx = localPixelY * groupPixelW + localPixelX;
-    let state = runningState[pixelIdx];
+#include "groupPixel"
+    let state = textureLoad(quadColor, vec2<i32>(i32(localPixelX), i32(localPixelY)), 0);
 
     let color = state.rgb + state.a * uniforms.bgA * vec3<f32>(uniforms.bgR, uniforms.bgG, uniforms.bgB);
     let alphaOut = (1.0 - state.a) + state.a * uniforms.bgA;
@@ -89,12 +83,7 @@ fn main(
     @builtin(workgroup_id) wgId: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-    if (wgId.x >= uniforms.groupTilesX || wgId.y >= uniforms.groupTilesY) { return; }
-
-    let localPixelX = wgId.x * TILE_SIZE + lid.x;
-    let localPixelY = wgId.y * TILE_SIZE + lid.y;
-    let groupPixelW = uniforms.groupTilesX * TILE_SIZE;
-    let pixelIdx = localPixelY * groupPixelW + localPixelX;
+#include "groupPixel"
 
     var sum = vec4<f32>(0.0);
     if (uniforms.countA > 0u) { sum = sum + accumA[pixelIdx]; }
@@ -141,14 +130,9 @@ fn main(
     @builtin(workgroup_id) wgId: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-    if (wgId.x >= uniforms.groupTilesX || wgId.y >= uniforms.groupTilesY) { return; }
-
-    let localPixelX = wgId.x * TILE_SIZE + lid.x;
-    let localPixelY = wgId.y * TILE_SIZE + lid.y;
-    if (uniforms.groupPixelOriginX + localPixelX >= uniforms.imageWidth ||
-        uniforms.groupPixelOriginY + localPixelY >= uniforms.imageHeight) { return; }
-    let groupPixelW = uniforms.groupTilesX * TILE_SIZE;
-    let pixelIdx = localPixelY * groupPixelW + localPixelX;
+#include "groupPixel"
+    if (uniforms.groupPixelMinX + localPixelX >= uniforms.imageWidth ||
+        uniforms.groupPixelMinY + localPixelY >= uniforms.imageHeight) { return; }
 
     let d = abs(shown(accumA[pixelIdx], uniforms.countA) - shown(accumB[pixelIdx], uniforms.countB));
     let error = 0.5 * max(max(d.r, d.g), max(d.b, d.a));

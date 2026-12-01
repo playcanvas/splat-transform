@@ -321,7 +321,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 `;
 
 // single-workgroup exclusive scan of counts → segment offsets, plus a working
-// copy for the scatter cursors (same 3-phase pattern as shaders/prefix-sum.ts).
+// copy for the scatter cursors.
 const scanWgsl = () => /* wgsl */ `
 struct Uniforms {
     numCentroids: u32

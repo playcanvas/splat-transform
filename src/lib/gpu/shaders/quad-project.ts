@@ -3,25 +3,11 @@ import { OPACITY_MAX, plateauCoreConstants } from '../../utils/opacity';
 
 import { wgslF32 } from './chunks/constants';
 
-/** Cache record precision: f32 throughout, or f16 radius, core, colour and opacity. */
-type QuadCachePrecision = 'f32' | 'f16';
-
 /**
- * Words per cache record:
- *
- * - `f32`: centre x, y | inverse covariance A, B, C | bounding radius |
- *   core | opacity | r, g, b (11 words).
- * - `f16`: centre x, y | A, B, C (f32) | radius, core (2 × f16) | r, g
- *   (2 × f16) | b, opacity (2 × f16) (8 words).
- *
- * The centre and inverse covariance stay f32 in both: they place and shape
- * the footprint, and f16 pixel coordinates step by a pixel or more across a
- * large image. A stochastic draw's depth comes from the key buffer.
- *
- * @param precision - Record precision.
- * @returns Words per record.
+ * Words per cache record: centre x, y | inverse covariance A, B, C |
+ * bounding radius | core | opacity | r, g, b.
  */
-const quadCacheWords = (precision: QuadCachePrecision): number => (precision === 'f32' ? 11 : 8);
+const QUAD_CACHE_WORDS = 11;
 
 const PLATEAU_CORE = plateauCoreConstants(SIGMA_CUTOFF);
 
@@ -45,13 +31,13 @@ const PLATEAU_CORE = plateauCoreConstants(SIGMA_CUTOFF);
  *
  * @param inputWgsl - The input's WGSL, its bindings starting at binding 3.
  * @param aaFilterCov - Screen-space filter of antialiased gaussians, in pixels².
- * @param precision - Cache record precision.
  * @returns WGSL source.
  */
-const quadProjectWgsl = (inputWgsl: string, aaFilterCov: number, precision: QuadCachePrecision) => /* wgsl */ `
+const quadProjectWgsl = (inputWgsl: string, aaFilterCov: number) => /* wgsl */ `
 #include "uniformsStruct"
 #include "constants"
 #include "inputContract"
+#include "sortableKey"
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read_write> cache: array<u32>;
@@ -61,7 +47,7 @@ ${inputWgsl}
 
 const AA_FILTER_COV: f32 = ${wgslF32(aaFilterCov)};
 const OPACITY_MAX: f32 = ${wgslF32(OPACITY_MAX)};
-const CACHE_WORDS: u32 = ${quadCacheWords(precision)}u;
+const CACHE_WORDS: u32 = ${QUAD_CACHE_WORDS}u;
 
 // Over-unity opacity is drawn with peak 1 as an opaque core of radius core (a fraction of
 // SIGMA_CUTOFF) with the plain gaussian's falloff stretched over the rest, so it ends at
@@ -73,12 +59,6 @@ fn plateauCore(amp: f32) -> f32 {
 
 // the projection chunks drop a gaussian through this; its key is already the sentinel
 fn writeInvalid(idx: u32) {}
-
-// Map an f32 to a u32 that sorts unsigned in the float's numeric order.
-fn sortableKey(v: f32) -> u32 {
-    let bits = bitcast<u32>(v);
-    return select(bits ^ 0x80000000u, ~bits, (bits & 0x80000000u) != 0u);
-}
 
 @compute @workgroup_size(64)
 fn main(
@@ -244,20 +224,12 @@ fn main(
     cache[base + 2u] = bitcast<u32>(cov11 * invDet);
     cache[base + 3u] = bitcast<u32>(-cov01 * invDet);
     cache[base + 4u] = bitcast<u32>(cov00 * invDet);
-${
-    precision === 'f32'
-        ? /* wgsl */ `
     cache[base + 5u] = bitcast<u32>(radius);
     cache[base + 6u] = bitcast<u32>(core);
     cache[base + 7u] = bitcast<u32>(alpha);
     cache[base + 8u] = bitcast<u32>(rgb.x);
     cache[base + 9u] = bitcast<u32>(rgb.y);
-    cache[base + 10u] = bitcast<u32>(rgb.z);`
-        : /* wgsl */ `
-    cache[base + 5u] = pack2x16float(vec2<f32>(radius, core));
-    cache[base + 6u] = pack2x16float(rgb.xy);
-    cache[base + 7u] = pack2x16float(vec2<f32>(rgb.z, alpha));`
-}
+    cache[base + 10u] = bitcast<u32>(rgb.z);
 
 #ifdef SORT_RADIAL
     // distance from the eye (always for equirect): from the world-space
@@ -270,4 +242,4 @@ ${
 }
 `;
 
-export { quadCacheWords, quadProjectWgsl, type QuadCachePrecision };
+export { QUAD_CACHE_WORDS, quadProjectWgsl };

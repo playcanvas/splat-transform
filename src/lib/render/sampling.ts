@@ -1,4 +1,5 @@
 import type { SamplePlan, SceneView } from '../gpu/gpu-scene-rasterizer';
+import { mulberry32 } from '../utils/random';
 
 import { aperturePoints } from './camera';
 import type { RenderCamera } from './camera';
@@ -204,12 +205,8 @@ const fixedSamples = (n: number, motion: boolean, lens: boolean): [number, numbe
     const triple = n > 1 && n % 2 !== 0 ? 3 : 0;
     if (triple) groups.push([0, 1, 2]);
     for (let i = triple; i < n; i += 2) groups.push(i + 1 < n ? [i, i + 1] : [i]);
-    // deterministic Fisher–Yates shuffle of the groups (LCG)
-    let seed = 12345;
-    const random = () => {
-        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-        return seed / 2 ** 32;
-    };
+    // deterministic Fisher–Yates shuffle of the groups
+    const random = mulberry32(12345);
     for (let i = groups.length - 1; i > 0; i--) {
         const j = Math.floor(random() * (i + 1));
         [groups[i], groups[j]] = [groups[j], groups[i]];
@@ -218,7 +215,7 @@ const fixedSamples = (n: number, motion: boolean, lens: boolean): [number, numbe
     return Array.from({ length: n }, (_, i) => {
         const t = motion ? (i + 0.5) / n : 0.5;
         if (!points) return [t, 0, 0];
-        // a lens-only frame keeps the aperture order, matching buildApertureCameras
+        // a lens-only frame keeps the aperture order
         const p = motion ? order[i] : i;
         return [t, points[p * 2], points[p * 2 + 1]];
     });
@@ -253,21 +250,17 @@ const samplePlan = (sampling: FrameSampling, toView: (camera: RenderCamera) => S
             return toView(camera(t, x, y));
         },
         error: qualityError(sampling.quality),
-        maxSamples,
-        isCheckpoint
+        maxSamples
     };
 };
 
 export {
     adaptiveSample,
-    concentricDisc,
     fixedSamples,
     isCheckpoint,
     qualityError,
     samplePlan,
-    sobol,
     DEFAULT_MAX_SAMPLES,
-    MIN_ADAPTIVE_SAMPLES,
     QUALITY_ERROR,
     type FrameSampling,
     type SamplingQuality

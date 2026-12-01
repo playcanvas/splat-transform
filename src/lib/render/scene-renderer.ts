@@ -21,7 +21,7 @@ import type { FrameSampling } from './sampling';
  */
 const MAX_GROUP_PIXELS = 4096 * 4096;
 
-/** Bytes per pixel of the largest group-sized buffers: the running state and the slice accumulator. */
+/** Bytes per pixel of the largest group-sized buffers: the sample accumulators. */
 const STATE_BYTES_PER_PIXEL = 16;
 
 /** Bytes of the cache record per gaussian: the largest per-row working buffer. */
@@ -274,19 +274,6 @@ class SceneRenderer {
     }
 
     /**
-     * Render the mean of several views: shutter or aperture samples,
-     * each composited separately with its own visibility,
-     * accumulated on the GPU in premultiplied linear light and quantized once.
-     *
-     * @param cameras - The samples; same constraints as {@link render}.
-     * @returns RGBA bytes, `width × height × 4`.
-     */
-    async renderSlices(cameras: RenderCamera[]): Promise<Uint8Array> {
-        const views = cameras.map((camera) => this.toView(camera));
-        return (await this.renderPlan({ views })).pixels;
-    }
-
-    /**
      * Render one frame sampling the shutter and the lens: a fixed number of
      * samples, or adaptively until the estimated error reaches the quality
      * target (see {@link FrameSampling}).
@@ -408,6 +395,7 @@ class SceneRenderer {
 
 export {
     SceneRenderer,
+    WORKING_BYTES,
     cameraView,
     groupTiles,
     residentSceneBytes,

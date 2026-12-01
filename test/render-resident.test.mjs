@@ -37,6 +37,12 @@ after(() => {
 
 const TIERS = ['resident', 'streamed-gpu', 'streamed-cpu'];
 
+// the mean of explicit views: a fixed shutter-only frame visits its sample
+// times in order, the centres of equal strata, so each view takes one
+const renderViews = async (renderer, views) => (await renderer.renderFrame({
+    camera: (t) => views[Math.floor(t * views.length)], motion: true, lens: false, samples: views.length
+})).pixels;
+
 /**
  * Deterministic scene on a 1/64 grid: `n` gaussians in [-4, 4]³ plus a
  * group behind a camera at z = 10 (z in [10.5, 14]), one gaussian whose
@@ -182,7 +188,7 @@ describe('scene renderer tiers agree', () => {
         const { Column, DataTable, dataTableToChunkSource } = await import('../src/lib/index.js');
         const { createChunkDataPool } = await import('../src/lib/chunk/index.js');
         const { SceneRenderer } = await import('../src/lib/render/index.js');
-        const { buildApertureCameras } = await import('../src/lib/render/camera.js');
+        const { lensCamera } = await import('../src/lib/render/camera.js');
         const n = 40 * 80;
         const values = {
             x: 0, y: 0, z: 0,
@@ -209,13 +215,14 @@ describe('scene renderer tiers agree', () => {
             await renderer.upload();
             try {
                 const sharp = await renderer.render(camera);
-                const blurred = await renderer.renderSlices(buildApertureCameras(camera, 1, 64));
+                const lens = (c, samples) => renderer.renderFrame({ camera: (t, x, y) => lensCamera(c, 1, x, y), motion: false, lens: true, samples }).then((f) => f.pixels);
+                const blurred = await lens(camera, 64);
                 const red = (image, x) => image[(32 * 64 + x) * 4];
                 assert.equal(red(sharp, 36), 0, `${tier}: outside the sharp edge`);
                 assert.ok(red(blurred, 36) > 10, `${tier}: blur extends into the background`);
                 assert.ok(red(sharp, 28) > 240, `${tier}: opaque surface`);
                 assert.ok(red(blurred, 28) < 240, `${tier}: background blends through the edge`);
-                const focused = await renderer.renderSlices(buildApertureCameras({ ...camera, focusDistance: 2 }, 1, 32));
+                const focused = await lens({ ...camera, focusDistance: 2 }, 32);
                 for (let i = 0; i < sharp.length; i++) {
                     assert.ok(Math.abs(focused[i] - sharp[i]) <= 1, `${tier}: focus plane changed at byte ${i}`);
                 }
@@ -360,7 +367,7 @@ describe('scene renderer tiers agree', () => {
                 });
                 await renderer.upload();
                 try {
-                    const image = await renderer.renderSlices([camera, empty]);
+                    const image = await renderViews(renderer, [camera, empty]);
                     const pixel = Array.from(image.subarray((8 * 16 + 8) * 4, (8 * 16 + 8) * 4 + 4));
                     const alpha = (1 + bgAlpha) / 2;
                     const linear = ((color + 0.055) / 1.055) ** 2.4;
@@ -401,7 +408,7 @@ describe('scene renderer tiers agree', () => {
         for (const tier of TIERS) {
             const renderer = await makeRenderer(scene, slices[0], tier);
             try {
-                const gpu = await renderer.renderSlices(slices);
+                const gpu = await renderViews(renderer, slices);
                 assert.ok(countForeground(gpu) > 1000, `${tier}: scene should cover the frame`);
 
                 // Reference: each slice rendered alone and the 8-bit results
@@ -424,7 +431,7 @@ describe('scene renderer tiers agree', () => {
 
                 // The colour-space round trip can move a value across an
                 // 8-bit rounding boundary, but must not visibly change it.
-                const twice = await renderer.renderSlices([slices[0], slices[0]]);
+                const twice = await renderViews(renderer, [slices[0], slices[0]]);
                 const single = await renderer.render(slices[0]);
                 for (let p = 0; p < single.length; p++) {
                     assert.ok(Math.abs(twice[p] - single[p]) <= 1, `${tier}: identical slices at ${p}`);

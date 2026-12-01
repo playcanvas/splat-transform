@@ -86,16 +86,8 @@ export const SIGMA_CUTOFF = 3.0;
 export const GAUSSIAN_FLOOR = Math.exp(-0.5 * SIGMA_CUTOFF * SIGMA_CUTOFF);
 
 /**
- * Floor on the far-plane distance, expressed as a multiple of the near
- * plane. If every scene-AABB corner sits behind the camera the
- * computed far would otherwise be ≤ near; this prevents a degenerate
- * frustum. Magic number; not from any reference.
- */
-export const FAR_PLANE_NEAR_FACTOR = 100;
-
-/**
- * Tile size in pixels: the workgroup of the per-pixel passes (gather,
- * finalize, accumulate) and the unit groups are measured in.
+ * Tile size in pixels: the workgroup of the per-pixel passes (finalize,
+ * accumulate, resolve, error) and the unit groups are measured in.
  */
 export const TILE_SIZE = 16;
 

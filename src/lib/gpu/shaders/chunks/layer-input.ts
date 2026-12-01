@@ -54,10 +54,6 @@ const SH_C4_6: f32 = 0.47308734787878004;
 const SH_C4_7: f32 = -1.7701307697799304;
 const SH_C4_8: f32 = 0.6258357354491761;
 
-fn inputCenter(j: u32) -> vec4<f32> {
-    return vec4<f32>(position[j * 3u], position[j * 3u + 1u], position[j * 3u + 2u], 1.0);
-}
-
 fn inputGaussian(j: u32) -> InputGaussian {
     var g: InputGaussian;
     g.center = vec3<f32>(attr(0u, j), attr(1u, j), attr(2u, j));

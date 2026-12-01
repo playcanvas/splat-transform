@@ -51,12 +51,14 @@ import { colorStride, SH_REST_COUNTS } from '../chunk';
 import type { ChunkData, ChunkDataPool, ChunkLayer, ChunkSource, ReadRequest, SHBands } from '../chunk';
 import type { CameraBasis, Projection } from '../render/camera';
 import { AA_FILTER_COV, MIN_ALPHA, TILE_SIZE } from '../render/config';
+import { isCheckpoint } from '../render/sampling';
 
 import { inputContractWgsl } from './gaussian-input';
 import type { GaussianInput, GaussianInputBinding, GaussianInputPart } from './gaussian-input';
 import { ERROR_BINS, ERROR_BINS_PER_LSB, accumulateWgsl, errorEstimateWgsl, resolveWgsl } from './shaders/accumulate';
 import { constantsChunk } from './shaders/chunks/constants';
 import { covariance3D } from './shaders/chunks/covariance-3d';
+import { groupPixel } from './shaders/chunks/group-pixel';
 import { jacobianEquirect } from './shaders/chunks/jacobian-equirect';
 import { jacobianOrtho } from './shaders/chunks/jacobian-ortho';
 import { jacobianPinhole } from './shaders/chunks/jacobian-pinhole';
@@ -70,12 +72,11 @@ import { shBand1 } from './shaders/chunks/sh-band-1';
 import { shBand2 } from './shaders/chunks/sh-band-2';
 import { shBand3 } from './shaders/chunks/sh-band-3';
 import { shBand4 } from './shaders/chunks/sh-band-4';
-import { depthKeysWgsl } from './shaders/depth-keys';
+import { depthKeysWgsl, sortableKeyWgsl } from './shaders/depth-keys';
 import { finalizeWgsl } from './shaders/finalize';
 import { COMPACT_BLOCK, quadCompactWgsl, quadCountWgsl, quadScanWgsl } from './shaders/quad-compact';
-import { QUADS_PER_INSTANCE, quadArgsWgsl, quadDrawWgsl, quadGatherWgsl } from './shaders/quad-draw';
-import { quadCacheWords, quadProjectWgsl } from './shaders/quad-project';
-import type { QuadCachePrecision } from './shaders/quad-project';
+import { QUADS_PER_INSTANCE, quadArgsWgsl, quadDrawWgsl } from './shaders/quad-draw';
+import { QUAD_CACHE_WORDS, quadProjectWgsl } from './shaders/quad-project';
 import { uniformsStruct, uniformFormatEntries } from './shaders/uniforms';
 
 /** Floats per gaussian in the source's position and geometric layers. */
@@ -162,11 +163,6 @@ type SceneRasterizerOptions = {
      * fill. The parts are supplied later, by `useInput`.
      */
     input?: Pick<GaussianInput, 'wgsl' | 'bindings'>;
-    /**
-     * Precision of the per-gaussian cache records: `f32` (44 bytes) or `f16`
-     * radius, core, colour and opacity (32 bytes). Default `f32`.
-     */
-    cache?: QuadCachePrecision;
     /** RGBA background, each channel in [0, 1]. */
     bgR: number;
     bgG: number;
@@ -199,7 +195,6 @@ type SamplePlan =
           view: (stream: number, k: number) => SceneView;
           error: number;
           maxSamples: number;
-          isCheckpoint: (samples: number) => boolean;
       };
 
 /** A rendered frame: its pixels and the most samples any group of it took. */
@@ -305,9 +300,8 @@ const histogramP99 = (histogram: Uint32Array): number => {
  * index order → a stable radix sort orders them front to back (ties by
  * index; streamed ranges arrive sorted and skip it) → one instanced draw
  * blends a quad per survivor into a float colour target, front to back in
- * the running state's transmittance form (rgb += colour × α × T, T ×= 1 − α)
- * → the target is copied into the running state that finalize, accumulate
- * and the adaptive error estimate read. Streamed ranges blend into the same
+ * transmittance form (rgb += colour × α × T, T ×= 1 − α), which finalize
+ * and accumulate read directly. Streamed ranges blend into the same
  * target one after another. The target is RGBA32F where the device can
  * blend it (`float32-blendable`), RGBA16F otherwise.
  *
@@ -318,8 +312,6 @@ const histogramP99 = (histogram: Uint32Array): number => {
 class GpuSceneRasterizer {
     private device: GraphicsDevice;
     private options: SceneRasterizerOptions;
-    private precision: QuadCachePrecision;
-    private cacheWords: number;
     private shaders: Shader[] = [];
     private bgFormats: BindGroupFormat[] = [];
     private computes: Compute[] = [];
@@ -341,7 +333,6 @@ class GpuSceneRasterizer {
     private argsShader: Shader;
     private argsFormat: BindGroupFormat;
     private drawCommands: DrawCommands;
-    private gatherCompute: Compute;
     private finalizeCompute: Compute;
     private accumulateCompute: Compute;
     private resolveCompute: Compute;
@@ -377,8 +368,8 @@ class GpuSceneRasterizer {
     private capacity = 0;
     private streamed = false;
     private ready = false;
-    /** Depth-key dispatches (streamed with the GPU sort only). */
-    private keyParts: PartCompute[] = [];
+    /** The depth-key dispatch over the resident positions (streamed with the GPU sort only). */
+    private keyCompute: Compute | null = null;
     /** Project dispatches, one per input part; streamed, one over the range buffers. */
     private projectParts: PartCompute[] = [];
     /** The layers the layer input reads: the scene when resident, the current range when streamed. */
@@ -403,7 +394,6 @@ class GpuSceneRasterizer {
     private visibleCountBuffer: StorageBuffer;
     /** Survivors of the last compaction. */
     private survivorsBuffer: StorageBuffer;
-    private runningStateBuffer: StorageBuffer;
     private outputBuffer: StorageBuffer;
     private accumABuffer: StorageBuffer | null = null;
     private accumBBuffer: StorageBuffer | null = null;
@@ -418,8 +408,6 @@ class GpuSceneRasterizer {
     constructor(device: GraphicsDevice, options: SceneRasterizerOptions) {
         this.device = device;
         this.options = options;
-        this.precision = options.cache ?? 'f32';
-        this.cacheWords = quadCacheWords(this.precision);
         this.groupPixelW = options.groupTilesX * TILE_SIZE;
         this.groupPixelH = options.groupTilesY * TILE_SIZE;
         this.maxDispatchDim =
@@ -436,6 +424,8 @@ class GpuSceneRasterizer {
             ['uniformsStruct', uniformsStruct],
             ['constants', constantsChunk],
             ['inputContract', inputContractWgsl],
+            ['sortableKey', sortableKeyWgsl],
+            ['groupPixel', groupPixel],
             ['packRGBA8', packRGBA8],
             ['projectionPinhole', projectionPinhole],
             ['projectionEquirect', projectionEquirect],
@@ -499,14 +489,14 @@ class GpuSceneRasterizer {
             bindings: (): GaussianInputBinding[] => [ro('position'), ro('geometric'), ro('color')]
         };
         const input = options.input ?? layerInput;
-        this.depthKeysShader = mkShader('scene-depth-keys', depthKeysWgsl(input.wgsl(3)), [
+        this.depthKeysShader = mkShader('scene-depth-keys', depthKeysWgsl(), [
             rw('sortKeys'),
             rw('visibleCount'),
-            ...input.bindings()
+            ro('position')
         ]);
         this.projectShader = mkShader(
             'scene-project',
-            quadProjectWgsl(input.wgsl(3), options.antiAliasFilterSize ?? AA_FILTER_COV, this.precision),
+            quadProjectWgsl(input.wgsl(3), options.antiAliasFilterSize ?? AA_FILTER_COV),
             [rw('cache'), rw('keys'), ...input.bindings()]
         );
         this.countCompute = mk('scene-count', quadCountWgsl(), [ro('keys'), rw('blockOffsets')]);
@@ -544,16 +534,11 @@ class GpuSceneRasterizer {
         this.shaders.push(this.argsShader);
         this.argsCompute = this.createCompute(this.argsShader, 'scene-args');
         this.drawCommands = new DrawCommands(device);
-        this.gatherCompute = mk('scene-gather', quadGatherWgsl(), [
-            new BindTextureFormat('quadColor', U, TEXTUREDIMENSION_2D, SAMPLETYPE_UNFILTERABLE_FLOAT, false),
-            rw('runningState')
-        ]);
-        this.finalizeCompute = mk('scene-finalize', finalizeWgsl(), [ro('runningState'), rw('output')]);
-        this.accumulateCompute = mk('scene-accumulate', accumulateWgsl(), [
-            ro('runningState'),
-            rw('accumA'),
-            rw('accumB')
-        ]);
+        // the per-pixel passes read the colour target the draw blends into
+        const colorTarget = () =>
+            new BindTextureFormat('quadColor', U, TEXTUREDIMENSION_2D, SAMPLETYPE_UNFILTERABLE_FLOAT, false);
+        this.finalizeCompute = mk('scene-finalize', finalizeWgsl(), [colorTarget(), rw('output')]);
+        this.accumulateCompute = mk('scene-accumulate', accumulateWgsl(), [colorTarget(), rw('accumA'), rw('accumB')]);
         this.resolveCompute = mk('scene-resolve', resolveWgsl(), [ro('accumA'), ro('accumB'), rw('output')]);
         this.errorCompute = mk('scene-error-estimate', errorEstimateWgsl(), [
             ro('accumA'),
@@ -564,15 +549,11 @@ class GpuSceneRasterizer {
         const groupPixels = this.groupPixelW * this.groupPixelH;
         this.visibleCountBuffer = new StorageBuffer(device, 4, BUFFERUSAGE_COPY_SRC | BUFFERUSAGE_COPY_DST);
         this.survivorsBuffer = new StorageBuffer(device, 4, 0);
-        this.runningStateBuffer = new StorageBuffer(device, groupPixels * 16, 0);
         this.outputBuffer = new StorageBuffer(device, groupPixels * 4, BUFFERUSAGE_COPY_SRC);
         this.histogramBuffer = new StorageBuffer(device, ERROR_BINS * 4, BUFFERUSAGE_COPY_SRC | BUFFERUSAGE_COPY_DST);
         this.scanCompute.setParameter('total', this.survivorsBuffer);
         this.argsCompute.setParameter('survivors', this.survivorsBuffer);
-        this.gatherCompute.setParameter('runningState', this.runningStateBuffer);
-        this.finalizeCompute.setParameter('runningState', this.runningStateBuffer);
         this.finalizeCompute.setParameter('output', this.outputBuffer);
-        this.accumulateCompute.setParameter('runningState', this.runningStateBuffer);
         this.resolveCompute.setParameter('output', this.outputBuffer);
         this.errorCompute.setParameter('histogram', this.histogramBuffer);
 
@@ -596,7 +577,8 @@ class GpuSceneRasterizer {
         this.drawPass = new RenderPass(device);
         this.drawPass.name = 'scene-draw';
         this.drawPass.init(this.renderTarget);
-        this.gatherCompute.setParameter('quadColor', this.colorTexture);
+        this.finalizeCompute.setParameter('quadColor', this.colorTexture);
+        this.accumulateCompute.setParameter('quadColor', this.colorTexture);
 
         // front to back in transmittance form, premultiplied source:
         // rgb += src.rgb × T, T ×= 1 − src.a
@@ -620,7 +602,7 @@ class GpuSceneRasterizer {
         ]);
         this.drawParams = new StorageBuffer(device, this.drawParamsData.byteLength, BUFFERUSAGE_COPY_DST);
         this.drawBindGroup = new (device as RasterDevice).emptyBindGroup.constructor(device, this.drawFormat);
-        const drawSource = quadDrawWgsl(this.precision, projection === 'equirect');
+        const drawSource = quadDrawWgsl(projection === 'equirect');
         this.drawShader = new Shader(device, {
             name: 'scene-draw',
             shaderLanguage: SHADERLANGUAGE_WGSL,
@@ -753,13 +735,12 @@ class GpuSceneRasterizer {
             );
         });
 
-        // The depth keys read the scene's positions (the other layers are
-        // bound only to satisfy the layout); the projection reads the range.
+        // The depth keys read the scene's positions; the projection reads the range.
         const keys = this.createCompute(this.depthKeysShader, 'scene-depth-keys');
-        this.bindLayers(this.scenePositionBuffer!)(keys);
+        keys.setParameter('position', this.scenePositionBuffer);
         keys.setParameter('sortKeys', this.depthKeysBuffer);
         keys.setParameter('visibleCount', this.visibleCountBuffer);
-        this.keyParts.push({ count: n, base: 0, compute: keys });
+        this.keyCompute = keys;
         this.setProjectParts([{ count: rangeRows, bind: this.bindLayers(this.positionBuffer!) }]);
         this.ready = true;
     }
@@ -876,11 +857,9 @@ class GpuSceneRasterizer {
         }
         if (this.numSplats === 0) return { order: this.orderReadback, visible: 0 };
         this.visibleCountBuffer.write(0, this.zero, 0, 1);
-        for (const part of this.keyParts) {
-            part.compute.setParameter('chunkSize', part.count);
-            part.compute.setParameter('partBase', part.base);
-            this.dispatch2D(part.compute, Math.ceil(part.count / 64), 'scene-depth-keys');
-        }
+        const keys = this.keyCompute!;
+        keys.setParameter('chunkSize', this.numSplats);
+        this.dispatch2D(keys, Math.ceil(this.numSplats / 64), 'scene-depth-keys');
         // all 32 key bits (float order is exact), stable with the identity payload
         const sorted = this.depthSort.sort(this.depthKeysBuffer!, this.numSplats, 32, undefined, true, true);
         this.submit();
@@ -900,7 +879,7 @@ class GpuSceneRasterizer {
     /**
      * Binds the layer input's three buffers: `position` as given, the other
      * layers from the current layer buffers (the range buffers when
-     * streaming, which the depth keys never read).
+     * streaming).
      *
      * @param position - The buffer bound as the position layer.
      * @returns The bind function of the part.
@@ -941,7 +920,7 @@ class GpuSceneRasterizer {
     private allocateWorking(rows: number): void {
         const device = this.device;
         const bytes = Math.max(4, rows * 4);
-        this.cacheBuffer = new StorageBuffer(device, Math.max(4, rows * this.cacheWords * 4), 0);
+        this.cacheBuffer = new StorageBuffer(device, Math.max(4, rows * QUAD_CACHE_WORDS * 4), 0);
         this.keysBuffer = new StorageBuffer(device, bytes, 0);
         // the sort borrows the packed keys as one of its ping-pong buffers
         this.compactKeysBuffer = new StorageBuffer(device, bytes, BUFFERUSAGE_COPY_SRC | BUFFERUSAGE_COPY_DST);
@@ -1110,15 +1089,13 @@ class GpuSceneRasterizer {
                 progressAt = 1;
                 lastProgressSamples = 0;
 
-                // Draw one view and copy it into the running state.
+                // Draw one view into the colour target.
                 const draw = async (view: SceneView, target: number) => {
                     signal?.throwIfAborted();
                     this.setUniforms(view, gx, gy, tilesX, tilesY, counts, target);
                     await slice(view);
-                    this.gatherCompute.setupDispatch(tilesX, tilesY, 1);
-                    this.device.computeDispatch([this.gatherCompute], 'scene-gather');
                 };
-                // Pack the group (the running state, or the accumulators' mean)
+                // Pack the group (the colour target, or the accumulators' mean)
                 // to RGBA8 and copy it into the image.
                 const packGroup = async (pack: Compute) => {
                     pack.setParameter('countA', counts[0]);
@@ -1199,7 +1176,7 @@ class GpuSceneRasterizer {
                         const stream = n & 1;
                         await sample(plan.view(stream, n >> 1), stream);
                         n++;
-                        if (n < plan.maxSamples && plan.isCheckpoint(n)) {
+                        if (n < plan.maxSamples && isCheckpoint(n)) {
                             lastError = await this.estimateError(counts, tilesX, tilesY);
                             if (firstError === 0) firstError = lastError;
                             if (lastError <= plan.error) break;
@@ -1412,15 +1389,11 @@ class GpuSceneRasterizer {
             groupPixelMaxY: originY + tilesY * TILE_SIZE,
             groupTilesX: tilesX,
             groupTilesY: tilesY,
-            groupPixelOriginX: originX,
-            groupPixelOriginY: originY,
             bgR: o.bgR,
             bgG: o.bgG,
             bgB: o.bgB,
             bgA: o.bgA,
             numSplats: this.numSplats,
-            rangeStart: 0,
-            emitBase: 0,
             countA: counts[0],
             countB: counts[1],
             sampleTarget: target,
@@ -1428,12 +1401,11 @@ class GpuSceneRasterizer {
             _p9: 0
         };
         const computes = [
-            ...this.keyParts.map((part) => part.compute),
+            ...(this.keyCompute ? [this.keyCompute] : []),
             ...this.projectParts.map((part) => part.compute),
             this.countCompute,
             this.scanCompute,
             this.compactCompute,
-            this.gatherCompute,
             this.finalizeCompute,
             this.accumulateCompute,
             this.resolveCompute,
@@ -1498,7 +1470,11 @@ class GpuSceneRasterizer {
     }
 
     private releaseScene(): void {
-        this.destroyParts(this.keyParts);
+        if (this.keyCompute) {
+            this.keyCompute.destroy();
+            this.computes.splice(this.computes.indexOf(this.keyCompute), 1);
+            this.keyCompute = null;
+        }
         this.destroyParts(this.projectParts);
         for (const buffer of [
             this.positionBuffer,
@@ -1538,7 +1514,6 @@ class GpuSceneRasterizer {
         this.depthSort.destroy();
         this.visibleCountBuffer.destroy();
         this.survivorsBuffer.destroy();
-        this.runningStateBuffer.destroy();
         this.outputBuffer.destroy();
         this.accumABuffer?.destroy();
         this.accumBBuffer?.destroy();
