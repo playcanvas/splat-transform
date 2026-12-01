@@ -1,4 +1,5 @@
 import type { SamplePlan, SceneView } from '../gpu/gpu-scene-rasterizer';
+import { ERROR_BINS_PER_LSB } from '../gpu/shaders/accumulate';
 import { mulberry32 } from '../utils/random';
 
 import { aperturePoints } from './camera';
@@ -37,7 +38,8 @@ type FrameSampling = {
     samples?: number;
     /**
      * Adaptive target: `'draft'`, `'normal'` or `'high'` (2, 1 and 0.5
-     * levels), or the error in levels. Default `'normal'`.
+     * levels), or the error in levels, at least 0.25 (the estimator's
+     * resolution). Default `'normal'`.
      */
     quality?: SamplingQuality | number;
     /** Most samples an adaptive frame renders. Default 512. */
@@ -82,8 +84,9 @@ const isCheckpoint = (n: number): boolean => {
  */
 const qualityError = (quality: SamplingQuality | number = 'normal'): number => {
     const error = typeof quality === 'number' ? quality : QUALITY_ERROR[quality];
-    if (!(error > 0) || !Number.isFinite(error)) {
-        throw new Error(`Invalid sampling quality: ${quality}. Use draft, normal, high or a positive error in levels.`);
+    // the error estimate resolves 1 / ERROR_BINS_PER_LSB levels: a finer target could never be met
+    if (!(error >= 1 / ERROR_BINS_PER_LSB) || !Number.isFinite(error)) {
+        throw new Error(`Invalid sampling quality: ${quality}. Use draft, normal, high or an error of at least ${1 / ERROR_BINS_PER_LSB} levels.`);
     }
     return error;
 };

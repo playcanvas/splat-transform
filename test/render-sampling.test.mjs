@@ -107,7 +107,7 @@ describe('sample sets', () => {
         assert.strictEqual(qualityError('draft'), 2);
         assert.strictEqual(qualityError('high'), 0.5);
         assert.strictEqual(qualityError(0.25), 0.25);
-        for (const bad of ['best', 0, -1, NaN, Infinity]) assert.throws(() => qualityError(bad));
+        for (const bad of ['best', 0, 0.1, -1, NaN, Infinity]) assert.throws(() => qualityError(bad));
     });
 
     it('a frame without motion or lens is one view; samples override quality', () => {
@@ -396,7 +396,7 @@ describe('adaptive frames', () => {
             const high = await renderer.renderFrame({ ...fast, quality: 'high' });
             assert.ok(draft.samples <= a.samples && a.samples <= high.samples, `draft ${draft.samples}, normal ${a.samples}, high ${high.samples}`);
 
-            const capped = await renderer.renderFrame({ ...fast, quality: 0.01, maxSamples: 20 });
+            const capped = await renderer.renderFrame({ ...fast, quality: 0.25, maxSamples: 20 });
             assert.strictEqual(capped.samples, 20, 'the cap ends an unconverged frame');
 
             // one fixed sample is the mid-shutter view, rendered as a plain frame

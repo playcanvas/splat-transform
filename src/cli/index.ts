@@ -562,7 +562,9 @@ const parseArguments = async () => {
         renderWidth = parseInteger(m[1]);
         renderHeight = parseInteger(m[2]);
     }
-    const renderNear = v['camera-near'] !== undefined ? parseNumber(v['camera-near'], 0) : undefined;
+    // an orthographic camera may sit inside the scene and clip behind itself
+    const renderNear =
+        v['camera-near'] !== undefined ? parseNumber(v['camera-near'], renderProjection === 'ortho' ? undefined : 0) : undefined;
     const renderAntiAliasFilterSize =
         v['aa-filter-size'] !== undefined ? parseNumber(v['aa-filter-size'], 0) : undefined;
     if (renderAntiAliasFilterSize !== undefined && renderAntiAliasFilterSize <= 0) {
@@ -1071,7 +1073,7 @@ IMAGE OUTPUT (.webp) — lossless WebP rendered via GPU rasterizer
         --camera-up        <x,y,z>          World up vector. Default: 0,1,0
         --camera-fov       <degrees>        Vertical field of view in degrees. Default: 60. Rejected with --projection equirect.
         --resolution       <WxH>            Output resolution, e.g. 1920x1080. Default: 1280x720 (pinhole) or 2048x1024 (equirect)
-        --camera-near      <n>              Near clip distance. Default: 0.2 (matches reference 3DGS)
+        --camera-near      <n>              Near clip distance; may be negative with --projection ortho. Default: 0.2 (matches reference 3DGS)
         --background       <r,g,b[,a]>      Background color in [0,1]. Default: 0,0,0,1
         --no-compensation                   Clamp opacity above 1 (from decimation) to 1 and draw every
                                               gaussian at opacity <= 1. For debugging and A/B comparison.
@@ -1094,7 +1096,7 @@ IMAGE OUTPUT (.webp) — lossless WebP rendered via GPU rasterizer
                                             Default for tracks: off. 1.0 = full interval; 0.5 = 180° shutter.
         --quality          <draft|normal|high|n>  Adaptive sampling for depth of field and motion blur: render samples
                                             (each at its own shutter instant and lens point) until the estimated
-                                            99th-percentile pixel error falls to 2, 1 or 0.5 output levels, or n levels.
+                                            99th-percentile pixel error falls to 2, 1 or 0.5 output levels, or n levels (n >= 0.25).
                                             Default: normal. A frame with little blur stops early, a fast pan keeps going.
         --samples          <n>              Render exactly n samples per blurred frame instead (stratified instants,
                                             evenly spread lens points); the output is the same on every run.
