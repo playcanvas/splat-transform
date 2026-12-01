@@ -459,4 +459,61 @@ describe('scene renderer tiers agree', () => {
             }
         }
     });
+    it('an out-of-memory error from the survivor sorter falls back to a streamed tier', async (t) => {
+        if (!device) return t.skip('no WebGPU adapter available');
+        const { Vec3 } = await import('playcanvas');
+        const { SceneRenderer } = await import('../src/lib/render/index.js');
+        const scene = await makeScene(500, 12);
+        const camera = {
+            position: new Vec3(0, 0, 10),
+            target: new Vec3(0, 0, 0),
+            up: new Vec3(0, 1, 0),
+            fovY: Math.PI / 3,
+            width: 64,
+            height: 64,
+            near: 0.125
+        };
+        const renderer = new SceneRenderer(device, scene.source, scene.pool, {
+            projection: 'pinhole',
+            width: camera.width,
+            height: camera.height,
+            background
+        });
+        // The device reports out-of-memory for the error scope in which the
+        // survivor sorter first allocates: the resident upload must catch it
+        // (and fall back) rather than meet it on the first render. The upload
+        // replaces the sorter, so the patch goes on its class
+        const proto = Object.getPrototypeOf(renderer.raster.sorter._impl);
+        const allocate = proto._allocateBuffers;
+        let failNext = true;
+        let pending = false;
+        proto._allocateBuffers = function (...args) {
+            if (failNext) {
+                failNext = false;
+                pending = true;
+            }
+            return allocate.apply(this, args);
+        };
+        const wgpu = device.wgpu;
+        const popErrorScope = wgpu.popErrorScope;
+        wgpu.popErrorScope = async function () {
+            const error = await popErrorScope.call(this);
+            if (pending) {
+                pending = false;
+                return { message: 'simulated sorter out-of-memory' };
+            }
+            return error;
+        };
+        try {
+            const tier = await renderer.upload();
+            assert.notStrictEqual(tier, 'resident', 'the sorter failure is caught in the resident upload');
+            assert.strictEqual(pending, false, 'the failure surfaced inside an error scope');
+            const image = await renderer.render(camera);
+            assert.ok(countForeground(image) > 0, `${tier}: renders the scene`);
+        } finally {
+            wgpu.popErrorScope = popErrorScope;
+            proto._allocateBuffers = allocate;
+            renderer.destroy();
+        }
+    });
 });

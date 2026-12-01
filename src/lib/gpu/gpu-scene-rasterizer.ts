@@ -948,6 +948,7 @@ class GpuSceneRasterizer {
         this.compactIndicesBuffer = new StorageBuffer(device, bytes, 0);
         this.blockOffsetsBuffer = new StorageBuffer(device, Math.max(4, Math.ceil(rows / COMPACT_BLOCK) * 4), 0);
         this.sorter.capacity = Math.max(1, rows);
+        this.reserveSorter(Math.max(1, rows));
         this.countCompute.setParameter('keys', this.keysBuffer);
         this.countCompute.setParameter('blockOffsets', this.blockOffsetsBuffer);
         this.scanCompute.setParameter('blockOffsets', this.blockOffsetsBuffer);
@@ -955,6 +956,31 @@ class GpuSceneRasterizer {
         this.compactCompute.setParameter('blockOffsets', this.blockOffsetsBuffer);
         this.compactCompute.setParameter('compactKeys', this.compactKeysBuffer);
         this.compactCompute.setParameter('compactIndices', this.compactIndicesBuffer);
+    }
+
+    /**
+     * Allocates the survivor sorter's buffers now, inside the caller's error
+     * scope, rather than on its first sort (which would put an allocation
+     * failure outside the out-of-memory fallback). The sorter is indirect, so
+     * a throwaway sort would need indirect dispatch slots; instead this runs
+     * the two allocation steps the engine's sorters take before dispatching
+     * (private engine API, as elsewhere here), with drawQuads's arguments:
+     * 32 bits, initial values, last pass skipped, destructive keys. The first
+     * real sort then finds its buffers in place.
+     *
+     * @param rows - Most survivors a sort takes.
+     */
+    private reserveSorter(rows: number): void {
+        const impl = (
+            this.sorter as unknown as {
+                _impl: {
+                    _setDestructiveKeys(destructive: boolean): void;
+                    _allocateBuffers(count: number, numBits: number, initialValues: boolean, skipLast: boolean): void;
+                };
+            }
+        )._impl;
+        impl._setDestructiveKeys(true);
+        impl._allocateBuffers(rows, 32, true, true);
     }
 
     /**
