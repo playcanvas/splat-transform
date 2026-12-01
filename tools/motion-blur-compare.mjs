@@ -3,7 +3,7 @@
  * Motion-blur slice-count comparison.
  *
  * Renders a camera orbit of `test/fixtures/motion-scene.mjs` whose speed
- * ramps up, down and up again, once per --motion-samples slice count, then
+ * ramps up, down and up again, once per --samples slice count, then
  * reports quality against a high-slice-count reference (PSNR per frame) and
  * the render time per frame, and assembles captioned 2×2 mosaics: stills at
  * the fastest and slowest frames, zoomed details, amplified difference
@@ -52,8 +52,8 @@ const zoom = parseInt(argValue('--zoom', '6'), 10);
 // Reference first, then the three candidate slice counts.
 const modeNames = ['ref', ...sampleCounts.map(n => `slices-${n}`)];
 const MODES = {
-    ref: { label: `${refSamples} slices (reference)`, args: ['--motion-samples', refSamples] },
-    ...Object.fromEntries(sampleCounts.map(n => [`slices-${n}`, { label: `${n} slice${n === 1 ? '' : 's'}`, args: ['--motion-samples', String(n)] }]))
+    ref: { label: `${refSamples} slices (reference)`, args: ['--samples', refSamples] },
+    ...Object.fromEntries(sampleCounts.map(n => [`slices-${n}`, { label: `${n} slice${n === 1 ? '' : 's'}`, args: ['--samples', String(n)] }]))
 };
 
 // ---- camera path --------------------------------------------------------

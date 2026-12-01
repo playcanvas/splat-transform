@@ -133,6 +133,9 @@ describe('sample sets', () => {
         h[0] = 980;
         h[7] = 20;
         assert.strictEqual(histogramP99(h), 2);
+        h[7] = 0;
+        h[h.length - 1] = 20;
+        assert.strictEqual(histogramP99(h), Infinity, 'the overflow bin has no upper edge');
     });
 });
 

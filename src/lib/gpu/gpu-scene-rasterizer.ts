@@ -256,7 +256,8 @@ type PartCompute = {
 
 /**
  * The 99th-percentile error of an error histogram: the upper edge of the
- * bin where the cumulative count reaches 99% of the pixels.
+ * bin where the cumulative count reaches 99% of the pixels, or infinity
+ * when that is the last bin, which also counts every larger error.
  *
  * @param histogram - Pixel counts per bin.
  * @returns The error, in 8-bit output levels.
@@ -266,11 +267,11 @@ const histogramP99 = (histogram: Uint32Array): number => {
     for (let b = 0; b < histogram.length; b++) total += histogram[b];
     const target = 0.99 * total;
     let cumulative = 0;
-    for (let b = 0; b < histogram.length; b++) {
+    for (let b = 0; b < histogram.length - 1; b++) {
         cumulative += histogram[b];
         if (cumulative >= target) return (b + 1) / ERROR_BINS_PER_LSB;
     }
-    return histogram.length / ERROR_BINS_PER_LSB;
+    return Infinity;
 };
 
 /**
@@ -1153,7 +1154,7 @@ class GpuSceneRasterizer {
                             groupProgress = taken / plan.views.length;
                         } else {
                             groupProgress = taken / plan.maxSamples;
-                            if (firstError > 0) {
+                            if (firstError > 0 && firstError < Infinity) {
                                 const span = Math.log(firstError / Math.min(firstError, plan.error));
                                 const fallen = Math.log(firstError / Math.max(lastError, 1e-9));
                                 groupProgress = Math.max(groupProgress, span > 0 ? fallen / span : 1);
@@ -1178,7 +1179,8 @@ class GpuSceneRasterizer {
                         n++;
                         if (n < plan.maxSamples && isCheckpoint(n)) {
                             lastError = await this.estimateError(counts, tilesX, tilesY);
-                            if (firstError === 0) firstError = lastError;
+                            // progress counts from the first estimate inside the histogram's range
+                            if (firstError === 0 || firstError === Infinity) firstError = lastError;
                             if (lastError <= plan.error) break;
                         }
                     }
