@@ -564,7 +564,9 @@ const parseArguments = async () => {
     }
     // an orthographic camera may sit inside the scene and clip behind itself
     const renderNear =
-        v['camera-near'] !== undefined ? parseNumber(v['camera-near'], renderProjection === 'ortho' ? undefined : 0) : undefined;
+        v['camera-near'] !== undefined
+            ? parseNumber(v['camera-near'], renderProjection === 'ortho' ? undefined : 0)
+            : undefined;
     const renderAntiAliasFilterSize =
         v['aa-filter-size'] !== undefined ? parseNumber(v['aa-filter-size'], 0) : undefined;
     if (renderAntiAliasFilterSize !== undefined && renderAntiAliasFilterSize <= 0) {

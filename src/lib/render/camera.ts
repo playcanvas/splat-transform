@@ -222,11 +222,4 @@ const aperturePoints = (samples: number): Float64Array => {
     return points;
 };
 
-export {
-    type Projection,
-    type RenderCamera,
-    type CameraBasis,
-    aperturePoints,
-    buildCameraBasis,
-    lensCamera
-};
+export { type Projection, type RenderCamera, type CameraBasis, aperturePoints, buildCameraBasis, lensCamera };
