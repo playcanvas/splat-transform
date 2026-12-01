@@ -439,6 +439,11 @@ describe('adaptive frames', () => {
             const fixedProgress = [];
             await renderer.renderFrame({ ...fast, samples: 8 }, { onProgress: (frame) => fixedProgress.push(frame.progress), progressInterval: 0 });
             assert.deepStrictEqual(fixedProgress, [1, 2, 3, 4, 5, 6, 7, 8].map((k) => k / 8));
+
+            // a timer's abort ends a fixed frame without a progress callback too
+            const timed = new AbortController();
+            setTimeout(() => timed.abort(), 0);
+            await assert.rejects(renderer.renderFrame({ ...fast, samples: 128 }, { signal: timed.signal }), { name: 'AbortError' });
         } finally {
             renderer.destroy();
             await scene.source.close();

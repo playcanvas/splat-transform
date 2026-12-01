@@ -1066,7 +1066,9 @@ class GpuSceneRasterizer {
         // progress readback waits for the GPU, which measures its sample rate;
         // the next progress comes that many samples later, so the queue never
         // holds much more than an interval of work (which also keeps an abort
-        // prompt). The first comes after the first sample.
+        // prompt). The first comes after the first sample. Without a progress
+        // callback the same checkpoints only wait for the GPU, which lets
+        // timers and events (and so an abort) run between samples.
         let progressAt = 1;
         let lastProgressTime = 0;
         let lastProgressSamples = 0;
@@ -1143,8 +1145,9 @@ class GpuSceneRasterizer {
                         image.set(bytes.subarray(src, src + copyW * 4), ((originY + row) * width + originX) * 4);
                     }
                 };
-                // Draw one sample and add it to accumulator `target`; hand the
-                // mean so far to onProgress when it is due.
+                // Draw one sample and add it to accumulator `target`; at each
+                // checkpoint wait for the GPU, handing the mean so far to
+                // onProgress if there is one.
                 const sample = async (view: SceneView, target: number) => {
                     await draw(view, target);
                     this.accumulateCompute.setupDispatch(tilesX, tilesY, 1);
@@ -1152,8 +1155,12 @@ class GpuSceneRasterizer {
                     this.submit();
                     counts[target]++;
                     const taken = counts[0] + counts[1];
-                    if (onProgress && taken >= progressAt) {
-                        await packGroup(this.resolveCompute);
+                    if (taken >= progressAt) {
+                        if (onProgress) {
+                            await packGroup(this.resolveCompute);
+                        } else {
+                            await this.workDone();
+                        }
                         const now = performance.now();
                         const rate =
                             lastProgressSamples > 0 && taken > lastProgressSamples
@@ -1163,6 +1170,7 @@ class GpuSceneRasterizer {
                         lastProgressSamples = taken;
                         progressAt = taken + Math.max(1, Math.round(rate * progressInterval));
                         signal?.throwIfAborted();
+                        if (!onProgress) return;
                         let groupProgress: number;
                         if (fixed) {
                             groupProgress = taken / plan.views.length;
@@ -1199,6 +1207,7 @@ class GpuSceneRasterizer {
                     }
                 }
                 await packGroup(pack);
+                signal?.throwIfAborted();
                 samples = Math.max(samples, counts[0] + counts[1]);
             }
         }
@@ -1461,6 +1470,13 @@ class GpuSceneRasterizer {
             this.releaseScene();
             throw new ResidentUploadError(oom.message);
         }
+    }
+
+    // Resolves once the GPU has finished the submitted work (a timer tick on a
+    // device without the queue).
+    private workDone(): Promise<void> {
+        const queue = (this.device as { wgpu?: { queue?: { onSubmittedWorkDone(): Promise<void> } } }).wgpu?.queue;
+        return queue ? queue.onSubmittedWorkDone() : new Promise((resolve) => setTimeout(resolve, 0));
     }
 
     private submit(): void {
