@@ -8,27 +8,32 @@ import { Transform } from '../utils';
 import type { BlockGridParams } from './voxel-query';
 
 /**
- * Context produced by the shared voxel filter setup pipeline.
+ * World-space Gaussians and scene bounds shared by filterCluster and filterFloaters.
  */
-type VoxelFilterContext = {
+type VoxelFilterInput = {
     pcDataTable: DataTable;
     extentsResult: GaussianExtentsResult;
     sceneBounds: Bounds;
+};
+
+/**
+ * Context produced by the shared voxel filter setup pipeline.
+ */
+type VoxelFilterContext = VoxelFilterInput & {
     bvh: GaussianBVH;
     gpuVoxelization: GpuVoxelization | null;
 };
 
 /**
- * Set up the common voxelization pipeline used by both filterCluster and filterFloaters.
- *
- * Transforms columns to world space, computes Gaussian extents, builds a BVH,
- * creates a GPU device, and uploads all Gaussians.
+ * Prepare the input shared by filterCluster and filterFloaters: transform the
+ * columns needed for voxelization to world space and compute Gaussian extents
+ * and scene bounds. CPU only, so callers can size and check the voxel grid
+ * before any GPU work.
  *
  * @param dataTable - Input Gaussian splat data.
- * @param createDevice - Function to create a GPU device for voxelization.
- * @returns Context containing all shared resources.
+ * @returns World-space Gaussians, their extents and the scene bounds.
  */
-const setupVoxelFilter = async (dataTable: DataTable, createDevice: DeviceCreator): Promise<VoxelFilterContext> => {
+const prepareVoxelFilterInput = (dataTable: DataTable): VoxelFilterInput => {
     const voxelColumns = [
         'x',
         'y',
@@ -55,6 +60,21 @@ const setupVoxelFilter = async (dataTable: DataTable, createDevice: DeviceCreato
     const extentsResult = computeGaussianExtents(pcDataTable);
     const sceneBounds = extentsResult.sceneBounds;
 
+    return { pcDataTable, extentsResult, sceneBounds };
+};
+
+/**
+ * Set up the common voxelization pipeline used by both filterCluster and filterFloaters.
+ *
+ * Builds a BVH over the prepared Gaussians, creates a GPU device, and uploads
+ * all Gaussians.
+ *
+ * @param input - Prepared input from `prepareVoxelFilterInput`.
+ * @param createDevice - Function to create a GPU device for voxelization.
+ * @returns Context containing all shared resources.
+ */
+const setupVoxelFilter = async (input: VoxelFilterInput, createDevice: DeviceCreator): Promise<VoxelFilterContext> => {
+    const { pcDataTable, extentsResult } = input;
     const bvh = new GaussianBVH(pcDataTable, extentsResult.extents);
     const device = await createDevice();
 
@@ -67,7 +87,7 @@ const setupVoxelFilter = async (dataTable: DataTable, createDevice: DeviceCreato
         throw e;
     }
 
-    return { pcDataTable, extentsResult, sceneBounds, bvh, gpuVoxelization };
+    return { ...input, bvh, gpuVoxelization };
 };
 
 /**
@@ -119,4 +139,11 @@ const buildBlockGridParams = (gridBounds: Bounds, voxelResolution: number): Bloc
     };
 };
 
-export { setupVoxelFilter, buildGaussianColumns, buildBlockGridParams, type VoxelFilterContext };
+export {
+    prepareVoxelFilterInput,
+    setupVoxelFilter,
+    buildGaussianColumns,
+    buildBlockGridParams,
+    type VoxelFilterContext,
+    type VoxelFilterInput
+};
