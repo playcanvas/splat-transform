@@ -9,6 +9,12 @@ import { plyCommentLines, splatModelComment } from './utils';
 
 const GEOMETRIC_COLS = ['rot_0', 'rot_1', 'rot_2', 'rot_3', 'scale_0', 'scale_1', 'scale_2', 'opacity'];
 
+// the original 3DGS (INRIA) training code's geometric order, as indices into GEOMETRIC_COLS
+const INRIA_GEOMETRIC_ORDER = [7, 4, 5, 6, 0, 1, 2, 3];
+
+// the INRIA layout's normal columns, always written as zero
+const INRIA_NORMALS = ['nx', 'ny', 'nz'];
+
 const plyType = (uint: boolean): string => (uint ? 'uint' : 'float');
 
 type WritePlyStreamingOptions = {
@@ -19,11 +25,19 @@ type WritePlyStreamingOptions = {
      * read `opacity_linear`. Default false.
      */
     logitOpacity?: boolean;
+    /**
+     * Write the column layout of the original 3DGS (INRIA) training code: `x y z`, zero
+     * `nx ny nz` normals, `f_dc_*` and `f_rest_*`, `opacity`, `scale_*`, then `rot_*`.
+     * Strict importers (e.g. PostShot, Octane) only recognize gaussians in this layout.
+     * Implies `logitOpacity`. Default false.
+     */
+    inriaLayout?: boolean;
 };
 
 // One output column: which layer + byte offset to read it from, and whether
-// it's a u32 (an `other` extra) rather than f32.
-type OutColumn = { name: string; layer: ChunkLayer; layerByteOffset: number; uint: boolean };
+// it's a u32 (an `other` extra) rather than f32. A null layer is a column no
+// layer feeds (the INRIA layout's normals), left zero.
+type OutColumn = { name: string; layer: ChunkLayer | null; layerByteOffset: number; uint: boolean };
 
 // A "run": a maximal span of output columns fed by consecutive words of a single
 // layer. Interleaving each run is a straight per-row block copy (see writePlyStreaming).
@@ -61,7 +75,9 @@ const writePlyStreaming = async (
     const N = meta.numGaussians;
     const layers = meta.availableLayers;
 
-    // Build the output column list in canonical layer order.
+    // Build the output column list: canonical layer order (position, geometric,
+    // color), or the INRIA layout (position, normals, color, geometric reordered).
+    const inria = !!options.inriaLayout;
     const columns: OutColumn[] = [];
     if (layers.has('position')) {
         columns.push(
@@ -70,20 +86,26 @@ const writePlyStreaming = async (
             { name: 'z', layer: 'position', layerByteOffset: 8, uint: false }
         );
     }
-    const linearOpacity = !!meta.opacityAboveOne && !options.logitOpacity;
-    if (layers.has('geometric')) {
+    if (inria) {
+        INRIA_NORMALS.forEach((name) => {
+            columns.push({ name, layer: null, layerByteOffset: 0, uint: false });
+        });
+    }
+    const linearOpacity = !!meta.opacityAboveOne && !options.logitOpacity && !inria;
+    const pushGeometric = () => {
+        if (!layers.has('geometric')) return;
         // 2DGS has no third scale axis: the column was materialized on read to
         // keep the layer uniform, so drop it again here.
-        GEOMETRIC_COLS.forEach((name, i) => {
+        const order = inria ? INRIA_GEOMETRIC_ORDER : GEOMETRIC_COLS.map((_, i) => i);
+        order.forEach((i) => {
+            const name = GEOMETRIC_COLS[i];
             if (meta.model === '2dgs' && name === 'scale_2') return;
             const column = name === 'opacity' && linearOpacity ? OPACITY_LINEAR_COLUMN : name;
             columns.push({ name: column, layer: 'geometric', layerByteOffset: i * 4, uint: false });
         });
-    }
-    // the record word holding the `opacity` logit, converted from true opacity per row (-1: none)
-    const logitWord = linearOpacity ? -1 : columns.findIndex((c) => c.name === 'opacity');
-    let clamped = 0;
-    if (layers.has('color')) {
+    };
+    const pushColor = () => {
+        if (!layers.has('color')) return;
         const names = [
             'f_dc_0',
             'f_dc_1',
@@ -93,9 +115,22 @@ const writePlyStreaming = async (
         names.forEach((name, i) => {
             columns.push({ name, layer: 'color', layerByteOffset: i * 4, uint: false });
         });
+    };
+    if (inria) {
+        pushColor();
+        pushGeometric();
+    } else {
+        pushGeometric();
+        pushColor();
     }
+    // the record word holding the `opacity` logit, converted from true opacity per row (-1: none)
+    const logitWord = linearOpacity ? -1 : columns.findIndex((c) => c.name === 'opacity');
+    let clamped = 0;
     if (layers.has('other')) {
         meta.extraColumns.forEach((e, i) => {
+            // the INRIA layout writes its own zero normals, so a source's normals
+            // (e.g. read from an INRIA file) would otherwise appear twice
+            if (inria && INRIA_NORMALS.includes(e.name)) return;
             columns.push({ name: e.name, layer: 'other', layerByteOffset: i * 4, uint: e.type === 'uint32' });
         });
     }
@@ -110,7 +145,8 @@ const writePlyStreaming = async (
     //   Within a layer, the source field order (how the reader packed the layer
     //   buffer) is identical to the output column order (both canonical). So each
     //   layer contributes a *contiguous block* of the output record, copied per
-    //   row as one straight block move. And because interleaving only relocates
+    //   row as one straight block move. (The INRIA layout reorders the geometric
+    //   layer, which just splits it into a few runs.) And because interleaving only relocates
     //   32-bit words — it never interprets values — we copy as Uint32 regardless
     //   of float/uint column type, so no per-element branch is needed.
     //
@@ -119,9 +155,15 @@ const writePlyStreaming = async (
     // A dropped column (2DGS omits scale_2) splits its layer into two runs rather
     // than breaking the copy: a run ends where the source words stop being
     // consecutive, and each run records where in the layer row it starts.
+    // Columns no layer feeds belong to no run: the record buffer starts zeroed
+    // and no run ever writes their words, so they stay zero.
     const runs: LayerRun[] = [];
     for (let c = 0; c < columns.length;) {
         const layer = columns[c].layer;
+        if (layer === null) {
+            c++;
+            continue;
+        }
         const srcStart = columns[c].layerByteOffset >> 2;
         let e = c;
         while (

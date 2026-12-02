@@ -61,6 +61,14 @@ type Options = {
      */
     plyLogitOpacity?: boolean;
 
+    /**
+     * Write PLY in the column layout of the original 3DGS (INRIA) training code: `x y z`,
+     * zero `nx ny nz` normals, `f_dc_*` and `f_rest_*`, `opacity`, `scale_*`, then `rot_*`.
+     * Strict importers (e.g. PostShot, Octane) only recognize gaussians in this layout.
+     * Implies `plyLogitOpacity`. Default false.
+     */
+    plyInriaLayout?: boolean;
+
     /** SOG format version to write (SOG, SOG bundle and LOD output). Default: 3. HTML output always embeds v2. */
     sogVersion?: 2 | 3;
 

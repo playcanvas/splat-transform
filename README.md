@@ -118,6 +118,8 @@ Decimation merges Gaussians without losing their mass, so a merged Gaussian's op
 - `opacity`, the standard logit, at most 1. Written for every scene that cannot exceed 1.
 - `opacity_linear`, the opacity itself, which may exceed 1, in place of `opacity`. Written for decimated scenes and for SOG v3 input that holds opacity above 1. Tools that don't know `opacity_linear` cannot read these files; `--ply-logit-opacity` writes the standard logit instead, clamping opacity above 1.
 
+By default PLY columns are written in splat-transform's own order. `--ply-inria` writes the layout of the original 3DGS training code instead (`x y z`, zero `nx ny nz` normals, `f_dc_*`/`f_rest_*`, `opacity`, `scale_*`, `rot_*`, always the standard opacity logit), which strict importers such as PostShot and Octane need to recognize the file as gaussians rather than a point cloud.
+
 On read, a PLY's `opacity_linear` is used when present (even alongside `opacity`). SOG v3, including the SOG in `.html` output, stores opacity above 1 directly; SOG v2 and the other formats clamp it to 1. An infinite logit reads as opacity 0 or 1 and is written back as the same infinity.
 
 ## Actions
@@ -242,6 +244,9 @@ Apply when writing `.ply` outputs.
     --ply-logit-opacity                 Write the standard opacity logit even when some gaussian's opacity
                                           exceeds 1 (clamped to 1), instead of opacity_linear. For tools that
                                           don't read opacity_linear
+    --ply-inria                         Write the original 3DGS (INRIA) column layout: x y z, zero nx ny nz
+                                          normals, f_dc/f_rest, opacity, scale, rot. For strict importers
+                                          (e.g. PostShot, Octane). Implies --ply-logit-opacity
 ```
 
 ### HTML Viewer Output Options

@@ -132,6 +132,19 @@ describe('PLY opacity', () => {
         assert.ok(Number.isFinite(stored[2]) && stored[2] > 16);
     });
 
+    it('the INRIA layout always writes the standard logit, clamping opacity above 1', async () => {
+        const pool = createChunkDataPool();
+        let result;
+        await captureWarnings(async () => {
+            result = await writeAndRead(sourceWith([0.25, 1.25], true), pool, { inriaLayout: true });
+        });
+        assert.match(result.header, /property float opacity\n/);
+        assert.doesNotMatch(result.header, /opacity_linear/);
+        const stored = Array.from(result.stored.getColumnByName('opacity').data);
+        assert.ok(Math.abs(sigmoid(stored[0]) - 0.25) < 1e-6);
+        assert.strictEqual(stored[1], Math.fround(opacityToLogit(1.25)));
+    });
+
     it('reads opacity_linear from a file that carries both properties', async () => {
         const pool = createChunkDataPool();
         const dt = createTestDataTable(4);
