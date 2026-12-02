@@ -83,6 +83,17 @@ import { uniformsStruct, uniformFormatEntries } from './shaders/uniforms';
 const POSITION_F32 = 3;
 const GEOMETRIC_F32 = 8;
 
+/**
+ * Bytes of a sort keys buffer for `n` keys, rounded up to whole vec4s: the
+ * OneSweep sorter's histogram pass reads its keys as `array<vec4<u32>>`, so a
+ * smaller buffer fails binding validation and a partial last vec4 reads out
+ * of bounds.
+ *
+ * @param n - Keys the buffer holds.
+ * @returns The buffer's size in bytes.
+ */
+const sortKeysBytes = (n: number) => Math.ceil(Math.max(1, n) / 4) * 16;
+
 // Raster entry points the engine keeps off its public GraphicsDevice type, and
 // BindGroup, which it does not export: drawing with a raw WGSL shader outside
 // an application needs both (the engine's shader preprocessing needs an
@@ -924,7 +935,11 @@ class GpuSceneRasterizer {
         this.cacheBuffer = new StorageBuffer(device, Math.max(4, rows * QUAD_CACHE_WORDS * 4), 0);
         this.keysBuffer = new StorageBuffer(device, bytes, 0);
         // the sort borrows the packed keys as one of its ping-pong buffers
-        this.compactKeysBuffer = new StorageBuffer(device, bytes, BUFFERUSAGE_COPY_SRC | BUFFERUSAGE_COPY_DST);
+        this.compactKeysBuffer = new StorageBuffer(
+            device,
+            sortKeysBytes(rows),
+            BUFFERUSAGE_COPY_SRC | BUFFERUSAGE_COPY_DST
+        );
         this.compactIndicesBuffer = new StorageBuffer(device, bytes, 0);
         this.blockOffsetsBuffer = new StorageBuffer(device, Math.max(4, Math.ceil(rows / COMPACT_BLOCK) * 4), 0);
         this.sorter.capacity = Math.max(1, rows);
@@ -975,7 +990,7 @@ class GpuSceneRasterizer {
         // (destructive keys), so it needs the sorter's copy usages.
         this.depthKeysBuffer = new StorageBuffer(
             this.device,
-            Math.max(4, n * 4),
+            sortKeysBytes(n),
             BUFFERUSAGE_COPY_SRC | BUFFERUSAGE_COPY_DST
         );
         if (n > 0) {
