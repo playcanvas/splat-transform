@@ -190,6 +190,43 @@ describe('streaming PLY pipeline (chunked read -> transform -> streaming write)'
         }
     });
 
+    it('writes the INRIA normals once when the source already has normals, and survives re-export', async () => {
+        const { createTestDataTable } = await import('./helpers/test-utils.mjs');
+        const dt = createTestDataTable(20);
+        // non-zero normals, then another extra column after them
+        dt.addColumn(new Column('nx', new Float32Array(20).fill(0.5)));
+        dt.addColumn(new Column('ny', new Float32Array(20).fill(-0.5)));
+        dt.addColumn(new Column('nz', new Float32Array(20).fill(1)));
+        dt.addColumn(new Column('custom', Float32Array.from({ length: 20 }, (_, i) => i * 0.25)));
+
+        const pool = createChunkDataPool({ chunkSize: 7 });
+        const writeInria = async (bytes) => {
+            const src = await readPly(await sourceFromBytes(bytes), pool);
+            const fs = new MemoryFileSystem();
+            await writePlyStreaming(src, pool, { filename: 'out.ply', inriaLayout: true }, fs);
+            await src.close();
+            return fs.results.get('out.ply');
+        };
+
+        const once = await writeInria(encodePlyBinary(dt));
+        const twice = await writeInria(once);
+        for (const bytes of [once, twice]) {
+            const header = new TextDecoder().decode(bytes.subarray(0, 4096)).split('end_header')[0];
+            const properties = [...header.matchAll(/^property \w+ (\S+)$/gm)].map((m) => m[1]);
+            for (const name of ['nx', 'ny', 'nz']) {
+                assert.strictEqual(properties.filter((p) => p === name).length, 1, `${name} written once`);
+            }
+            assert.deepStrictEqual(properties.slice(3, 6), ['nx', 'ny', 'nz']);
+            assert.strictEqual(properties.at(-1), 'custom');
+
+            const out = await decodePlyToDataTable(await sourceFromBytes(bytes));
+            for (const name of ['nx', 'ny', 'nz']) {
+                assert.ok(out.getColumnByName(name).data.every((v) => v === 0), `${name} is zero`);
+            }
+            assertColumnEqual('custom', out.getColumnByName('custom').data, dt.getColumnByName('custom').data, 'custom');
+        }
+    });
+
     it('streams from disk with a bounded, scene-size-independent memory footprint', async () => {
         const dir = await mkdtemp(join(tmpdir(), 'ply-streaming-'));
         const inPath = join(dir, 'in.ply');

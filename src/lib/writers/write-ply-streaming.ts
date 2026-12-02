@@ -12,6 +12,9 @@ const GEOMETRIC_COLS = ['rot_0', 'rot_1', 'rot_2', 'rot_3', 'scale_0', 'scale_1'
 // the original 3DGS (INRIA) training code's geometric order, as indices into GEOMETRIC_COLS
 const INRIA_GEOMETRIC_ORDER = [7, 4, 5, 6, 0, 1, 2, 3];
 
+// the INRIA layout's normal columns, always written as zero
+const INRIA_NORMALS = ['nx', 'ny', 'nz'];
+
 const plyType = (uint: boolean): string => (uint ? 'uint' : 'float');
 
 type WritePlyStreamingOptions = {
@@ -84,11 +87,9 @@ const writePlyStreaming = async (
         );
     }
     if (inria) {
-        columns.push(
-            { name: 'nx', layer: null, layerByteOffset: 0, uint: false },
-            { name: 'ny', layer: null, layerByteOffset: 0, uint: false },
-            { name: 'nz', layer: null, layerByteOffset: 0, uint: false }
-        );
+        INRIA_NORMALS.forEach((name) => {
+            columns.push({ name, layer: null, layerByteOffset: 0, uint: false });
+        });
     }
     const linearOpacity = !!meta.opacityAboveOne && !options.logitOpacity && !inria;
     const pushGeometric = () => {
@@ -127,6 +128,9 @@ const writePlyStreaming = async (
     let clamped = 0;
     if (layers.has('other')) {
         meta.extraColumns.forEach((e, i) => {
+            // the INRIA layout writes its own zero normals, so a source's normals
+            // (e.g. read from an INRIA file) would otherwise appear twice
+            if (inria && INRIA_NORMALS.includes(e.name)) return;
             columns.push({ name: e.name, layer: 'other', layerByteOffset: i * 4, uint: e.type === 'uint32' });
         });
     }
