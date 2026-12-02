@@ -181,6 +181,7 @@ const cliOptionsConfig = {
     'lod-file-count': { type: 'string', default: '' },
     'spz-version': { type: 'string', default: '4' },
     'ply-logit-opacity': { type: 'boolean', default: false },
+    'ply-inria': { type: 'boolean', default: false },
     'sog-version': { type: 'string', default: '3' },
     'sog-blind': { type: 'string', multiple: true },
     'sog-extras': { type: 'string' },
@@ -702,6 +703,7 @@ const parseArguments = async () => {
             .map(parseInteger),
         spzVersion: spzVersion as 3 | 4,
         plyLogitOpacity: v['ply-logit-opacity'],
+        plyInriaLayout: v['ply-inria'],
         sogVersion: sogVersion as 2 | 3,
         sogBlind,
         ...(v['sog-extras'] !== undefined ? { sogExtras: await readJsonFile(v['sog-extras']) } : {}),
@@ -1041,6 +1043,9 @@ PLY OUTPUT (.ply)
         --ply-logit-opacity                 Write the standard opacity logit even when some gaussian's opacity
                                               exceeds 1 (clamped to 1), instead of opacity_linear. For tools that
                                               don't read opacity_linear
+        --ply-inria                         Write the original 3DGS (INRIA) column layout: x y z, zero nx ny nz
+                                              normals, f_dc/f_rest, opacity, scale, rot. For strict importers
+                                              (e.g. PostShot, Octane). Implies --ply-logit-opacity
 
 HTML VIEWER OUTPUT (.html)
         --viewer-settings  <settings.json>  HTML viewer settings JSON file

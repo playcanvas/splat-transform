@@ -159,6 +159,37 @@ describe('streaming PLY pipeline (chunked read -> transform -> streaming write)'
         }
     });
 
+    it('writes the INRIA layout: zero normals, colour before opacity, scale and rotation', async () => {
+        const { createTestDataTable } = await import('./helpers/test-utils.mjs');
+        const dt = createTestDataTable(40, { includeSH: true, shBands: 2 });
+        const plyBytes = encodePlyBinary(dt);
+
+        const pool = createChunkDataPool({ chunkSize: 7 });
+        const src = await readPly(await sourceFromBytes(plyBytes), pool);
+        const fs = new MemoryFileSystem();
+        await writePlyStreaming(src, pool, { filename: 'out.ply', inriaLayout: true }, fs);
+        await src.close();
+
+        const bytes = fs.results.get('out.ply');
+        const header = new TextDecoder().decode(bytes.subarray(0, 4096)).split('end_header')[0];
+        const properties = [...header.matchAll(/^property float (\S+)$/gm)].map((m) => m[1]);
+        assert.deepStrictEqual(properties, [
+            'x', 'y', 'z', 'nx', 'ny', 'nz',
+            'f_dc_0', 'f_dc_1', 'f_dc_2',
+            ...Array.from({ length: 24 }, (_, k) => `f_rest_${k}`),
+            'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3'
+        ]);
+
+        const out = await decodePlyToDataTable(await sourceFromBytes(bytes));
+        assert.strictEqual(out.numRows, dt.numRows);
+        for (const name of ['nx', 'ny', 'nz']) {
+            assert.ok(out.getColumnByName(name).data.every((v) => v === 0), `${name} is zero`);
+        }
+        for (const name of dt.columnNames) {
+            assertColumnEqual(name, out.getColumnByName(name).data, dt.getColumnByName(name).data, `column '${name}'`);
+        }
+    });
+
     it('streams from disk with a bounded, scene-size-independent memory footprint', async () => {
         const dir = await mkdtemp(join(tmpdir(), 'ply-streaming-'));
         const inPath = join(dir, 'in.ply');

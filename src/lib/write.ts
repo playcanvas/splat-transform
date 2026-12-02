@@ -196,7 +196,12 @@ const writeSource = async (writeSourceOptions: WriteSourceOptions, fs: FileSyste
 
     switch (outputFormat) {
         case 'ply':
-            await writePlyStreaming(source, pool, { filename, logitOpacity: options.plyLogitOpacity }, fs);
+            await writePlyStreaming(
+                source,
+                pool,
+                { filename, logitOpacity: options.plyLogitOpacity, inriaLayout: options.plyInriaLayout },
+                fs
+            );
             break;
         case 'sog':
         case 'sog-bundle':
