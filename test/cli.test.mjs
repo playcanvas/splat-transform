@@ -318,6 +318,36 @@ describe('CLI decimate (terminal PLY restriction)', () => {
     });
 });
 
+describe('CLI streaming filter counts', () => {
+    const args = [
+        'test/fixtures/splat/minimal.splat',
+        '--filter-nan',
+        '--filter-value', 'x,eq,0',
+        '--filter-box', '-2,-2,-2,2,2,2',
+        '--filter-sphere', '0,0,0,0.5',
+        'null'
+    ];
+
+    it('reports each filter relative to its own input on stderr', async () => {
+        const result = await runCli(args);
+        assert.strictEqual(result.code, 0, result.stderr);
+        assert.strictEqual(result.stdout, '');
+        assert.deepStrictEqual(result.stderr.match(/Filter [^\n]+/g), [
+            'Filter NaN: no change',
+            'Filter by value: removed 2 gaussians',
+            'Filter box: no change',
+            'Filter sphere: removed 1 gaussian'
+        ]);
+    });
+
+    it('respects --quiet', async () => {
+        const result = await runCli(['--quiet', ...args]);
+        assert.strictEqual(result.code, 0, result.stderr);
+        assert.strictEqual(result.stderr, '');
+        assert.strictEqual(result.stdout, '');
+    });
+});
+
 describe('CLI filter-nan (zero-norm rotation)', () => {
     it('drops all-zero rotation rows through the source path', async () => {
         const { mkdtemp, readFile: readFileFs, rm, writeFile } = await import('node:fs/promises');
