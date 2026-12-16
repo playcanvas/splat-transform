@@ -17,7 +17,7 @@ import {
 import { processDataTable } from './process';
 import type { ProcessAction, ProcessOptions } from './process';
 import { formatSourceInfo, formatSourceStats } from './source-info';
-import { logger, Transform } from './utils';
+import { fmtCount, logger, Transform } from './utils';
 import { withBlindOrigins } from './utils/sog-blind';
 
 /**
@@ -66,6 +66,13 @@ const processSource = async (
 ): Promise<ChunkSource> => {
     let src = source;
 
+    const applyFilter = (label: string, indices: Uint32Array): ChunkSource => {
+        const removed = src.meta.numGaussians - indices.length;
+        const delta = removed === 0 ? 'no change' : `removed ${fmtCount(removed)} gaussian${removed === 1 ? '' : 's'}`;
+        logger.info(`${label}: ${delta}`);
+        return filterSource(src, indices, pool);
+    };
+
     for (const action of actions) {
         switch (action.kind) {
             case 'translate':
@@ -78,16 +85,16 @@ const processSource = async (
                 src = mapSource(src, new Transform(undefined, undefined, action.value));
                 break;
             case 'filterNaN':
-                src = filterSource(src, await filterNaNRows(src, pool), pool);
+                src = applyFilter('Filter NaN', await filterNaNRows(src, pool));
                 break;
             case 'filterByValue':
-                src = filterSource(src, await filterByValueRows(src, pool, action), pool);
+                src = applyFilter('Filter by value', await filterByValueRows(src, pool, action));
                 break;
             case 'filterBox':
-                src = filterSource(src, await filterBoxRows(src, pool, action), pool);
+                src = applyFilter('Filter box', await filterBoxRows(src, pool, action));
                 break;
             case 'filterSphere':
-                src = filterSource(src, await filterSphereRows(src, pool, action), pool);
+                src = applyFilter('Filter sphere', await filterSphereRows(src, pool, action));
                 break;
             case 'filterBands':
                 src = reduceBandsSource(src, action.value, pool);
