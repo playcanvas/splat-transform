@@ -392,3 +392,64 @@ describe('shPaletteWeights', () => {
         assert.deepStrictEqual(Array.from(weights), [1, 1, 1]);
     });
 });
+
+describe('writeSogSource: means quantization', () => {
+    // the writer's position encoding: log transform, then a 16-bit lerp between the axis min and max
+    const logTransform = (v) => Math.sign(v) * Math.log(Math.abs(v) + 1);
+    const invLogTransform = (v) => Math.sign(v) * (Math.exp(Math.abs(v)) - 1);
+
+    for (const version of [2, 3]) {
+        it(`v${version} stores each position at the nearest 16-bit step`, async () => {
+            const n = 2048;
+            const dt = createTestDataTable(n);
+            dt.transform = Transform.PLY.clone();
+            const rand = mulberry32(7 + version);
+            const axes = [[-20, 30], [-0.5, 2], [3, 140]];
+            axes.forEach(([lo, hi], a) => {
+                const col = dt.getColumnByName(['x', 'y', 'z'][a]).data;
+                // both ends of the range first, so the quantization range is known
+                col[0] = lo;
+                col[1] = hi;
+                for (let i = 2; i < n; i++) col[i] = lo + rand() * (hi - lo);
+                // values just under and just over a step boundary
+                const llo = logTransform(col[0]);
+                const lhi = logTransform(col[1]);
+                for (let i = 2; i < 66; i++) {
+                    const q = Math.floor(rand() * 65534) + (i % 2 ? 0.999 : 0.001);
+                    col[i] = invLogTransform(llo + (q / 65535) * (lhi - llo));
+                }
+            });
+
+            // pass the identity order so the writer keeps row order (no Morton sort)
+            const indices = new Uint32Array(n);
+            for (let i = 0; i < n; i++) indices[i] = i;
+            const pool = createChunkDataPool();
+            const fs = new MemoryFileSystem();
+            await writeSogSource(dataTableToChunkSource(dt, pool.chunkSize), pool,
+                { filename: 'out.sog', bundle: true, iterations: 3, logging: 'silent', version, indices }, fs);
+
+            const rfs = new MemoryReadFileSystem();
+            rfs.set('out.sog', fs.results.get('out.sog'));
+            const decoded = await readSog(new ZipReadFileSystem(await rfs.createSource('out.sog')), 'meta.json');
+            assert.strictEqual(decoded.numRows, n);
+
+            for (const name of ['x', 'y', 'z']) {
+                const src = dt.getColumnByName(name).data;
+                const out = decoded.getColumnByName(name).data;
+                const llo = logTransform(src[0]);
+                const lhi = logTransform(src[1]);
+                const steps = (v) => (65535 * (logTransform(v) - llo)) / (lhi - llo);
+                let maxErr = 0;
+                let sumErr = 0;
+                for (let i = 0; i < n; i++) {
+                    const err = steps(out[i]) - steps(src[i]);
+                    maxErr = Math.max(maxErr, Math.abs(err));
+                    sumErr += err;
+                }
+                const meanErr = sumErr / n;
+                assert.ok(maxErr <= 0.51, `${name}: max error ${maxErr.toFixed(3)} steps, expected at most half a step`);
+                assert.ok(Math.abs(meanErr) < 0.05, `${name}: mean error ${meanErr.toFixed(3)} steps, expected about 0`);
+            }
+        });
+    }
+});

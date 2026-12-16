@@ -747,9 +747,15 @@ const finishSogWrite = async (
             const meansU = new Uint8Array(width * height * channels);
             for (let i = 0; i < numRows; ++i) {
                 const g = indices[i];
-                const x = (65535 * (logTransform(pos[g * 3 + 0]) - minMax[0][0])) / (minMax[0][1] - minMax[0][0]);
-                const y = (65535 * (logTransform(pos[g * 3 + 1]) - minMax[1][0])) / (minMax[1][1] - minMax[1][0]);
-                const z = (65535 * (logTransform(pos[g * 3 + 2]) - minMax[2][0])) / (minMax[2][1] - minMax[2][0]);
+                const x = Math.round(
+                    (65535 * (logTransform(pos[g * 3 + 0]) - minMax[0][0])) / (minMax[0][1] - minMax[0][0])
+                );
+                const y = Math.round(
+                    (65535 * (logTransform(pos[g * 3 + 1]) - minMax[1][0])) / (minMax[1][1] - minMax[1][0])
+                );
+                const z = Math.round(
+                    (65535 * (logTransform(pos[g * 3 + 2]) - minMax[2][0])) / (minMax[2][1] - minMax[2][0])
+                );
                 const ti = i;
                 meansL[ti * 4] = x & 0xff;
                 meansL[ti * 4 + 1] = y & 0xff;
