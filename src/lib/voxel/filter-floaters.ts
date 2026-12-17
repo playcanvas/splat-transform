@@ -2,8 +2,14 @@ import type { DataTable } from '../data-table';
 import type { DeviceCreator } from '../types';
 import { fmtCount, fmtDistance, logger } from '../utils';
 
-import { setupVoxelFilter, buildGaussianColumns, buildBlockGridParams } from './filter-pipeline';
+import {
+    prepareVoxelFilterInput,
+    setupVoxelFilter,
+    buildGaussianColumns,
+    buildBlockGridParams
+} from './filter-pipeline';
 import type { VoxelFilterContext } from './filter-pipeline';
+import { assertVoxelGridFits } from './grid-limits';
 import { buildBlockLookup, isCenterInOccupiedVoxel, gaussianContributesToVoxels } from './voxel-query';
 import { alignGridBounds, voxelizeToBuffer } from './voxelize';
 
@@ -57,21 +63,24 @@ const filterFloaters = async (
 
     let ctx: VoxelFilterContext | undefined;
     try {
-        ctx = await setupVoxelFilter(dataTable, createDevice);
+        const input = prepareVoxelFilterInput(dataTable);
+        const { sceneBounds } = input;
 
-        const sceneExtentX = ctx.sceneBounds.max.x - ctx.sceneBounds.min.x;
-        const sceneExtentY = ctx.sceneBounds.max.y - ctx.sceneBounds.min.y;
-        const sceneExtentZ = ctx.sceneBounds.max.z - ctx.sceneBounds.min.z;
+        const sceneExtentX = sceneBounds.max.x - sceneBounds.min.x;
+        const sceneExtentY = sceneBounds.max.y - sceneBounds.min.y;
+        const sceneExtentZ = sceneBounds.max.z - sceneBounds.min.z;
 
-        const gridBounds = alignGridBounds(
-            ctx.sceneBounds.min.x,
-            ctx.sceneBounds.min.y,
-            ctx.sceneBounds.min.z,
-            ctx.sceneBounds.max.x,
-            ctx.sceneBounds.max.y,
-            ctx.sceneBounds.max.z,
-            voxelResolution
-        );
+        const gridBoundsFor = (resolution: number) =>
+            alignGridBounds(
+                sceneBounds.min.x,
+                sceneBounds.min.y,
+                sceneBounds.min.z,
+                sceneBounds.max.x,
+                sceneBounds.max.y,
+                sceneBounds.max.z,
+                resolution
+            );
+        const gridBounds = gridBoundsFor(voxelResolution);
 
         const grid = buildBlockGridParams(gridBounds, voxelResolution);
         const nx = grid.numBlocksX * 4;
@@ -82,6 +91,17 @@ const filterFloaters = async (
         logger.info(
             `scene: ${fmtDistance(sceneExtentX)} x ${fmtDistance(sceneExtentY)} x ${fmtDistance(sceneExtentZ)}, grid: ${nx} x ${ny} x ${nz} voxels (${fmtCount(totalVoxels)}) @ ${fmtDistance(voxelResolution)}`
         );
+
+        // Reject an oversized grid before building the BVH or creating a GPU device.
+        assertVoxelGridFits({
+            label: 'filterFloaters',
+            sceneBounds,
+            voxelResolution,
+            gridBoundsFor,
+            sizeOption: '--filter-floaters'
+        });
+
+        ctx = await setupVoxelFilter(input, createDevice);
 
         const buffer = await voxelizeToBuffer(
             ctx.bvh,

@@ -5,7 +5,12 @@ import type { DeviceCreator } from '../types';
 import { fmtCount, fmtDistance, logger } from '../utils';
 
 import type { BlockMaskBuffer } from './block-mask-buffer';
-import { setupVoxelFilter, buildGaussianColumns, buildBlockGridParams } from './filter-pipeline';
+import {
+    prepareVoxelFilterInput,
+    setupVoxelFilter,
+    buildGaussianColumns,
+    buildBlockGridParams
+} from './filter-pipeline';
 import type { VoxelFilterContext } from './filter-pipeline';
 import { twoLevelBFS } from './flood-fill';
 import { BLOCK_EMPTY, BLOCK_MIXED, BLOCKS_PER_WORD, EVEN_BITS, SOLID_WORD, SparseVoxelGrid } from './sparse-voxel-grid';
@@ -176,7 +181,7 @@ const filterCluster = async (
 
     let ctx: VoxelFilterContext | undefined;
     try {
-        ctx = await setupVoxelFilter(dataTable, createDevice);
+        ctx = await setupVoxelFilter(prepareVoxelFilterInput(dataTable), createDevice);
 
         const clampedResolution = Math.max(0.01, voxelResolution);
         // Per-axis cap: 4096 voxels = 1024 blocks. Total blocks <= 1024^3 = 2^30,

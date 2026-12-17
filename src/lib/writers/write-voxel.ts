@@ -20,6 +20,8 @@ import { version } from '../version';
 import { filterAndFillBlocks, alignGridBounds, carve, fillExterior, fillFloor, voxelizeToBuffer } from '../voxel';
 import type { NavSeed } from '../voxel';
 import type { BlockMaskBuffer } from '../voxel/block-mask-buffer';
+import { assertVoxelGridFits } from '../voxel/grid-limits';
+import type { VoxelGridLimit } from '../voxel/grid-limits';
 import { SparseVoxelGrid } from '../voxel/sparse-voxel-grid';
 
 import { buildCollisionMesh } from './collision-glb';
@@ -104,6 +106,42 @@ const cropBufferBounds = (
     };
 };
 
+/**
+ * Estimate the peak mutable-grid storage of the navigation, fill and
+ * collision stages: `simultaneousGrids` dense 2-bit block-type arrays plus the
+ * mixed-block mask hash.
+ *
+ * @param totalBlocks - Blocks in the grid.
+ * @param simultaneousGrids - Grids alive at once.
+ * @param mixedCount - Mixed blocks the grid holds.
+ * @returns Estimated peak bytes.
+ */
+const mutableGridPeakBytes = (totalBlocks: number, simultaneousGrids: number, mixedCount: number): number => {
+    const typeBytes = Math.ceil(totalBlocks / 16) * 4;
+    const mixedCapacity = 2 ** Math.ceil(Math.log2(Math.max(16, Math.ceil(mixedCount / 0.7))));
+    return typeBytes * simultaneousGrids + mixedCapacity * 16;
+};
+
+/**
+ * Pre-voxelization form of `assertMutableGridFits`. The dense block-type
+ * arrays are sized by the grid alone, so a grid whose type arrays already
+ * exceed the safety limit is rejected before voxelizing rather than after.
+ *
+ * @param simultaneousGrids - Grids alive at once.
+ * @returns The mutable-grid limit with no mixed blocks counted yet.
+ */
+const mutableGridLimit = (simultaneousGrids: number): VoxelGridLimit => {
+    const peakMiB = (totalBlocks: number) =>
+        Math.ceil(mutableGridPeakBytes(totalBlocks, simultaneousGrids, 0) / (1024 * 1024));
+    return {
+        fits: (totalBlocks) => mutableGridPeakBytes(totalBlocks, simultaneousGrids, 0) <= MAX_MUTABLE_GRID_PEAK_BYTES,
+        reason: (totalBlocks) =>
+            `so navigation, fill, and collision output would require at least ${peakMiB(totalBlocks)} MiB of ` +
+            `mutable-grid storage, exceeding the ${MAX_MUTABLE_GRID_PEAK_BYTES / (1024 * 1024)} MiB safety limit`,
+        remedy: 'disable navigation, fill, and collision output'
+    };
+};
+
 const assertMutableGridFits = (
     buffer: BlockMaskBuffer,
     nbx: number,
@@ -118,10 +156,7 @@ const assertMutableGridFits = (
         );
     }
 
-    const typeBytes = Math.ceil(totalBlocks / 16) * 4;
-    const mixedCapacity = 2 ** Math.ceil(Math.log2(Math.max(16, Math.ceil(buffer.mixedCount / 0.7))));
-    const maskBytes = mixedCapacity * 16;
-    const estimatedPeak = typeBytes * simultaneousGrids + maskBytes;
+    const estimatedPeak = mutableGridPeakBytes(totalBlocks, simultaneousGrids, buffer.mixedCount);
     if (estimatedPeak > MAX_MUTABLE_GRID_PEAK_BYTES) {
         throw new Error(
             `Voxel mutation would require approximately ${fmtCount(Math.ceil(estimatedPeak / (1024 * 1024)))} MiB ` +
@@ -458,6 +493,8 @@ const writeVoxel = async (options: WriteVoxelOptions, fs: FileSystem): Promise<v
     const hasNav = !!(navCapsule && navSeed && navCapsule.height > 0);
     const hasFillExterior = !!(navExteriorRadius && navSeed);
     const hasFloorFill = floorFill;
+    const needsMutableGrid = hasFillExterior || hasFloorFill || hasNav || collisionMeshShape !== null;
+    const simultaneousGrids = hasFillExterior || hasFloorFill || hasNav ? 4 : 2;
 
     // Build a DataTable in engine space containing only the columns needed
     // for voxelization (no SH, so SH rotation cost is never paid).
@@ -494,18 +531,6 @@ const writeVoxel = async (options: WriteVoxelOptions, fs: FileSystem): Promise<v
     let gpuDilation: GpuDilation | null = null;
     let bvh: GaussianBVH | null = null;
     try {
-        const bvhSub = logger.group('Building BVH');
-        logger.debug(
-            `scene extents: (${bounds.min.x.toFixed(2)},${bounds.min.y.toFixed(2)},${bounds.min.z.toFixed(2)}) - (${bounds.max.x.toFixed(2)},${bounds.max.y.toFixed(2)},${bounds.max.z.toFixed(2)})`
-        );
-
-        bvh = new GaussianBVH(pcDataTable, extentsResult.extents);
-        bvhSub.end();
-
-        const device = await createDevice();
-        gpuVoxelization = new GpuVoxelization(device);
-        gpuVoxelization.uploadAllGaussians(pcDataTable, extentsResult.extents);
-
         // Align grid bounds to block boundaries BEFORE voxelization so the
         // block coordinates used during voxelization match what the reader
         // expects. fillExterior and fillFloor both need a margin of empty
@@ -519,21 +544,51 @@ const writeVoxel = async (options: WriteVoxelOptions, fs: FileSystem): Promise<v
         // Vertical pad is only contributed by exteriorPad — fillFloor's
         // dilation is XZ-only, and Y padding would extend the wall pillars
         // above the splat's natural ceiling and below its floor.
-        const exteriorPad = hasFillExterior
-            ? (Math.ceil(navExteriorRadius! / voxelResolution) + 1) * voxelResolution
-            : 0;
-        const floorPad = hasFloorFill ? (Math.ceil(floorFillDilation / voxelResolution) + 1) * voxelResolution : 0;
-        const padXZ = Math.max(exteriorPad, floorPad);
-        const padY = exteriorPad;
-        let gridBounds = alignGridBounds(
-            bounds.min.x - padXZ,
-            bounds.min.y - padY,
-            bounds.min.z - padXZ,
-            bounds.max.x + padXZ,
-            bounds.max.y + padY,
-            bounds.max.z + padXZ,
-            voxelResolution
+        const gridBoundsFor = (resolution: number): Bounds => {
+            const exteriorPad = hasFillExterior ? (Math.ceil(navExteriorRadius! / resolution) + 1) * resolution : 0;
+            const floorPad = hasFloorFill ? (Math.ceil(floorFillDilation / resolution) + 1) * resolution : 0;
+            const padXZ = Math.max(exteriorPad, floorPad);
+            const padY = exteriorPad;
+            return alignGridBounds(
+                bounds.min.x - padXZ,
+                bounds.min.y - padY,
+                bounds.min.z - padXZ,
+                bounds.max.x + padXZ,
+                bounds.max.y + padY,
+                bounds.max.z + padXZ,
+                resolution
+            );
+        };
+        let gridBounds = gridBoundsFor(voxelResolution);
+
+        // Reject an oversized grid before building the BVH or creating a GPU
+        // device. The mutable grids' dense type arrays are sized by the grid
+        // alone, so their safety limit can be checked now too. It is the
+        // stricter limit, so check it first: its suggested voxel size then
+        // satisfies both.
+        const gridCheck = {
+            label: 'writeVoxel',
+            sceneBounds: bounds,
+            voxelResolution,
+            gridBoundsFor,
+            sizeOption: '--voxel-size'
+        };
+        if (needsMutableGrid) {
+            assertVoxelGridFits({ ...gridCheck, limit: mutableGridLimit(simultaneousGrids) });
+        }
+        assertVoxelGridFits(gridCheck);
+
+        const bvhSub = logger.group('Building BVH');
+        logger.debug(
+            `scene extents: (${bounds.min.x.toFixed(2)},${bounds.min.y.toFixed(2)},${bounds.min.z.toFixed(2)}) - (${bounds.max.x.toFixed(2)},${bounds.max.y.toFixed(2)},${bounds.max.z.toFixed(2)})`
         );
+
+        bvh = new GaussianBVH(pcDataTable, extentsResult.extents);
+        bvhSub.end();
+
+        const device = await createDevice();
+        gpuVoxelization = new GpuVoxelization(device);
+        gpuVoxelization.uploadAllGaussians(pcDataTable, extentsResult.extents);
 
         const buffer = await voxelizeToBuffer(bvh, gpuVoxelization, gridBounds, voxelResolution, opacityCutoff);
         bvh = null;
@@ -552,7 +607,6 @@ const writeVoxel = async (options: WriteVoxelOptions, fs: FileSystem): Promise<v
         buffer.clear();
         filterSub.end();
 
-        const needsMutableGrid = hasFillExterior || hasFloorFill || hasNav || collisionMeshShape !== null;
         let glbBytes: Uint8Array | null = null;
         let octree: SparseOctree;
 
@@ -574,7 +628,6 @@ const writeVoxel = async (options: WriteVoxelOptions, fs: FileSystem): Promise<v
             );
             filteredBuffer.clear();
         } else {
-            const simultaneousGrids = hasFillExterior || hasFloorFill || hasNav ? 4 : 2;
             assertMutableGridFits(filteredBuffer, nbxInit, nbyInit, nbzInit, simultaneousGrids);
 
             const loadSub = logger.group('Loading grid');
