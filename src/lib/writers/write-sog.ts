@@ -563,25 +563,25 @@ const startSogWrite = async (
                           layers.geometric[5],
                           layers.geometric[6]
                       );
-                      return kmeansToColorError(
-                          layers.shRest,
-                          numRows,
-                          restCount,
-                          weights,
-                          colorError,
-                          version === 3 ? MAX_SH_PALETTE : 65536,
-                          gpuDevice,
-                          onStep
-                      );
+              return kmeansToColorError(
+                  shBands > 1 ? new Float32Array(layers.shRest.buffer, layers.shRest.byteOffset, numRows * 9) : layers.shRest,
+                  numRows,
+                  shBands > 1 ? 9 : restCount,
+                  weights,
+                  colorError,
+                  version === 3 ? MAX_SH_PALETTE : 65536,
+                  gpuDevice,
+                  onStep
+              );
                   }
                   // fixed size; with no device after all the CPU Lloyd loop,
                   // and Lloyd's streaming mode for scenes too large for the
                   // colour search (its iterations don't map onto the probe
                   // progress bar)
                   return kmeansInterleaved(
-                      layers.shRest,
+                      shBands > 1 ? new Float32Array(layers.shRest.buffer, layers.shRest.byteOffset, numRows * 9) : layers.shRest,
                       numRows,
-                      restCount,
+                      shBands > 1 ? 9 : restCount,
                       fixedPaletteSize,
                       options.iterations,
                       gpuDevice,
