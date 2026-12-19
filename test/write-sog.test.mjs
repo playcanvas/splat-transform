@@ -157,6 +157,18 @@ describe('writeSogSource: native SOG from a ChunkSource', () => {
         compareSummaries(await computeStatsView(decoded), expected, { tolerance: 0.5, allowExtraColumns: true });
     });
 
+    it('multi-band SH processing (e.g. -H 2) completes without hanging', async () => {
+        const dt = createTestDataTable(1000, { includeSH: true, shBands: 2 });
+        dt.transform = Transform.PLY.clone();
+
+        const pool = createChunkDataPool();
+        const fs = new MemoryFileSystem();
+        await writeSogSource(dataTableToChunkSource(dt, pool.chunkSize), pool,
+            { filename: 'out-h2.sog', bundle: false, iterations: 2, logging: 'silent' }, fs);
+
+        assert.ok(fs.results.get('meta.json'), 'successfully wrote SOG with -H 2');
+    });
+
     it('flat splats (scale_2 = -Infinity, a valid filterNaN survivor) produce a finite codebook', async () => {
         // Regression: one -Infinity pooled into the scales quantizer used to
         // NaN-poison all 256 codebook entries (JSON nulls; readers decode
