@@ -4,6 +4,8 @@ import { create, globals } from 'webgpu';
 
 import { logger } from '../lib';
 
+import { getGpuSelectionWarning } from './gpu-selection';
+
 const initializeGlobals = () => {
     Object.assign(globalThis, globals);
 
@@ -150,6 +152,11 @@ const createDevice = async (adapterName?: string, backend?: string): Promise<Gra
     // fails loudly without wrapping each call site in its own error scope.
     // wgpu is private on WebgpuGraphicsDevice but exposed in practice
     const wgpu: GPUDevice | undefined = graphicsDevice['wgpu'];
+
+    const warning = getGpuSelectionWarning(wgpu?.adapterInfo ?? graphicsDevice['gpuAdapter']?.info, adapterName);
+    if (warning) {
+        logger.warn(warning);
+    }
 
     // A corrupted GPU result must never be written out, so we escalate to a hard
     // failure: re-raise on the next tick so main()'s uncaughtException handler
