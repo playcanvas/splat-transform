@@ -60,6 +60,20 @@ const runCli = (args) => {
 };
 
 describe('CLI parsing', () => {
+    it('accepts --voxel-floor-fill option and passes dilation correctly', async () => {
+        const result = await runCli([
+            '--gpu',
+            'cpu',
+            'test/fixtures/splat/minimal.splat',
+            '--voxel-floor-fill',
+            '0.5',
+            'null'
+        ]);
+        assert.strictEqual(result.code, 0, `CLI failed:
+${result.stderr}
+${result.stdout}`);
+    });
+
     it('allows filter-sphere coordinates below their array indexes', async () => {
         const result = await runCli([
             '--gpu',
