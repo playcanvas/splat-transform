@@ -487,7 +487,7 @@ const parseArguments = async () => {
     let floorFillDilation = 0;
     if (floorFillStr !== undefined) {
         floorFill = true;
-        floorFillDilation = floorFillStr ? parseNumber(floorFillStr, 0) : 1.6;
+        floorFillDilation = floorFillStr ? parseNumber(floorFillStr, 0) : 0;
     }
 
     let navCapsule: { height: number; radius: number } | undefined;
