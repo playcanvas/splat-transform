@@ -224,3 +224,68 @@ describe('readPly format line', () => {
         await assert.rejects(readPly(new BufferReadSource(ply), createChunkDataPool()), /unsupported PLY format 'ascii'/);
     });
 });
+
+describe('readPly header variants', () => {
+    // One vertex: float x/y/z, then an extra column of each scalar type.
+    const encode = (types, extraLines = []) => {
+        const [i8, u8, i16, u16, i32, u32, f32, f64] = types;
+        const header = new TextEncoder().encode([
+            'ply', 'format binary_little_endian 1.0', ...extraLines, 'element vertex 1',
+            `property ${f32} x`, `property ${f32} y`, `property ${f32} z`,
+            `property ${i8} a`, `property ${u8} b`, `property ${i16} c`, `property ${u16} d`,
+            `property ${i32} e`, `property ${u32} f`, `property ${f32} g`, `property ${f64} h`,
+            'end_header', ''
+        ].join('\n'));
+        const body = new DataView(new ArrayBuffer(38));
+        [1, 2, 3].forEach((v, i) => body.setFloat32(i * 4, v, true));
+        body.setInt8(12, -1);
+        body.setUint8(13, 200);
+        body.setInt16(14, -2, true);
+        body.setUint16(16, 60000, true);
+        body.setInt32(18, -3, true);
+        body.setUint32(22, 4000000000, true);
+        body.setFloat32(26, 0.5, true);
+        body.setFloat64(30, -0.25, true);
+        const out = new Uint8Array(header.length + body.byteLength);
+        out.set(header, 0);
+        out.set(new Uint8Array(body.buffer), header.length);
+        return out;
+    };
+
+    const classic = ['char', 'uchar', 'short', 'ushort', 'int', 'uint', 'float', 'double'];
+    const sized = ['int8', 'uint8', 'int16', 'uint16', 'int32', 'uint32', 'float32', 'float64'];
+
+    const assertDecodes = async (ply) => {
+        const pool = createChunkDataPool();
+        const source = await readPly(new BufferReadSource(ply), pool);
+        const { layouts, extraColumns } = source.meta;
+        assert.deepStrictEqual(extraColumns.map(c => c.type), [...Array(6).fill('uint32'), 'float32', 'float32']);
+
+        const pos = pool.acquire('position', layouts.position, 1);
+        const other = pool.acquire('other', layouts.other, 1);
+        await source.read({ chunkIndex: 0, position: pos, other });
+        assert.deepStrictEqual(Array.from(new Float32Array(pos.data, 0, 3)), [1, 2, 3]);
+        // integer extras are stored as uint32, so negative values wrap
+        assert.deepStrictEqual(Array.from(new Uint32Array(other.data, 0, 6)), [-1 >>> 0, 200, -2 >>> 0, 60000, -3 >>> 0, 4000000000]);
+        assert.deepStrictEqual(Array.from(new Float32Array(other.data, 24, 2)), [0.5, -0.25]);
+        pos.release(); other.release();
+        await source.close();
+    };
+
+    it('reads sized type names the same as the classic names', async () => {
+        await assertDecodes(encode(classic));
+        await assertDecodes(encode(sized));
+    });
+
+    it('ignores obj_info lines', async () => {
+        await assertDecodes(encode(classic, ['obj_info num_cols 1', 'obj_info']));
+    });
+
+    it('rejects unknown types and header lines', async () => {
+        for (const type of ['float16', 'int64', 'Float32', 'constructor']) {
+            const types = classic.with(6, type);
+            await assert.rejects(readPly(new BufferReadSource(encode(types)), createChunkDataPool()), /invalid property line/);
+        }
+        await assert.rejects(readPly(new BufferReadSource(encode(classic, ['bogus line'])), createChunkDataPool()), /unrecognized header line 'bogus'/);
+    });
+});

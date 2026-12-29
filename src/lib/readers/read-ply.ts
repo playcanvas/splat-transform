@@ -108,6 +108,18 @@ const commentsMeta = (comments: string[]): { comments?: string[] } => {
     return kept.length > 0 ? { comments: kept } : {};
 };
 
+// Sized type names, mapped to the classic names used throughout this reader.
+const TYPE_ALIASES = new Map<string, string>([
+    ['int8', 'char'],
+    ['uint8', 'uchar'],
+    ['int16', 'short'],
+    ['uint16', 'ushort'],
+    ['int32', 'int'],
+    ['uint32', 'uint'],
+    ['float32', 'float'],
+    ['float64', 'double']
+]);
+
 const getDataType = (type: string) => {
     switch (type) {
         case 'char':
@@ -223,6 +235,7 @@ const readHeader = async (source: ReadSource): Promise<PlyHeader> => {
         switch (words[0]) {
             case 'ply':
             case 'end_header':
+            case 'obj_info':
                 break;
             case 'format':
                 format = words[1] ?? '';
@@ -235,11 +248,13 @@ const readHeader = async (source: ReadSource): Promise<PlyHeader> => {
                 current = { name: words[1], count: parseInt(words[2], 10), properties: [] };
                 elements.push(current);
                 break;
-            case 'property':
-                if (!current || words.length !== 3 || !getDataType(words[1]))
-                    throw new Error('readPly: invalid property line');
-                current.properties.push({ name: words[2], type: words[1] });
+            case 'property': {
+                if (!current || words.length !== 3) throw new Error('readPly: invalid property line');
+                const type = TYPE_ALIASES.get(words[1]) ?? words[1];
+                if (!getDataType(type)) throw new Error('readPly: invalid property line');
+                current.properties.push({ name: words[2], type });
                 break;
+            }
             default:
                 throw new Error(`readPly: unrecognized header line '${words[0]}'`);
         }
