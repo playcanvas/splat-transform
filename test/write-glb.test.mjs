@@ -4,7 +4,8 @@
  * The spec requires SCALE to be linear and non-negative and OPACITY to be a
  * normalized linear value in [0, 1]. splat-transform stores scale in log-space
  * and opacity as a logit internally (PLY convention), so the writer must apply
- * exp() to scale and sigmoid() to opacity on export.
+ * exp() to scale and sigmoid() to opacity on export. ROTATION must hold unit
+ * quaternions, while trained PLY files store them at any length.
  */
 
 import assert from 'node:assert';
@@ -157,6 +158,30 @@ describe('writeGlb KHR_gaussian_splatting conformance', function () {
             assert.ok(approx(got, sigmoid(splat.opacity)),
                 `splat ${i} opacity: expected sigmoid(${splat.opacity})=${sigmoid(splat.opacity)}, got ${got}`);
             assert.ok(got >= 0 && got <= 1, `opacity must be in [0, 1], got ${got}`);
+        });
+    });
+
+    it('writes ROTATION as unit quaternions', async function () {
+        // [w, x, y, z]: the same turn at unit length and doubled, a short one, and a degenerate one
+        const rots = [[0.8, 0.6, 0, 0], [1.6, 1.2, 0, 0], [-0.4, 0, -0.3, 0], [0, 0, 0, 0]];
+        const n = rots.length;
+        const dataTable = new DataTable(makeTable().columns.map(({ name }) => {
+            const match = /^rot_(\d)$/.exec(name);
+            return new Column(name, match ? new Float32Array(rots.map(r => r[match[1]])) : new Float32Array(n));
+        }));
+
+        const fs = new MemoryFileSystem();
+        await writeGlb({ filename: '/out.glb', dataTable }, fs);
+        const { json, bin } = parseGlb(fs.results.get('/out.glb'));
+        const { accessor, values } = readAttribute(json, bin, 'KHR_gaussian_splatting:ROTATION');
+
+        assert.strictEqual(accessor.type, 'VEC4');
+        assert.strictEqual(accessor.count, n);
+
+        // glTF order [x, y, z, w]
+        const expected = [[0.6, 0, 0, 0.8], [0.6, 0, 0, 0.8], [0, -0.6, 0, -0.8], [0, 0, 0, 1]];
+        expected.flat().forEach((v, i) => {
+            assert.ok(approx(values[i], v), `splat ${i >> 2} rotation[${i % 4}]: expected ${v}, got ${values[i]}`);
         });
     });
 });
