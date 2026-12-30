@@ -1,4 +1,4 @@
-import { basename, dirname, resolve } from 'pathe';
+import { basename, dirname, join } from 'pathe';
 
 import { createChunkDataPool, SH_REST_COUNTS } from '../chunk';
 import type { ChunkDataPool, ChunkSource } from '../chunk';
@@ -666,7 +666,7 @@ const finishSogWrite = async (
     // simple-API default discards it. Level 6 is libwebp's preset for the
     // simple API's own defaults (method 4, quality 75).
     const writeWebp = (filename: string, data: Uint8Array, w = width, h = height, exact = false): Promise<void> => {
-        const pathname = zipFs ? filename : resolve(dirname(outputFilename), filename);
+        const pathname = zipFs ? filename : join(dirname(outputFilename), filename);
         const encoded = runEncodeWebp(data, w, h, webpEffort ?? (exact ? 6 : undefined));
         const write = writeChain.then(async () => {
             const webp = await encoded;

@@ -28,6 +28,7 @@ import {
     writeSog,
     writeSpz,
     writeCsv,
+    writeLodSource,
     writeSource,
     MemoryReadFileSystem,
     MemoryFileSystem,
@@ -495,13 +496,9 @@ describe('SOG Format (Unbundled)', () => {
         }, writeFs);
 
         // Create a read filesystem with all written files
-        // Note: writeSog uses pathe.resolve which creates absolute paths for texture files
-        // We need to map these back to relative paths for reading
         const readFs = new MemoryReadFileSystem();
         for (const [name, data] of writeFs.results.entries()) {
-            // Extract just the filename for texture files (they're stored with absolute paths)
-            const baseName = name.includes('/') ? name.split('/').pop() : name;
-            readFs.set(baseName, data);
+            readFs.set(name, data);
         }
 
         // Verify meta.json is present
@@ -518,6 +515,46 @@ describe('SOG Format (Unbundled)', () => {
             tolerance: 0.5,
             allowExtraColumns: true
         });
+    });
+});
+
+describe('Multi-file output to a UNC path', () => {
+    const assertAllUnder = (fs, dir) => {
+        const outside = [...fs.results.keys()].filter(name => !name.startsWith(dir));
+        assert.deepStrictEqual(outside, []);
+    };
+
+    it('should write SOG textures next to meta.json', async () => {
+        const fs = new MemoryFileSystem();
+        await writeSog({
+            filename: '//server/share/scene/meta.json',
+            dataTable: createMinimalTestData(),
+            bundle: false,
+            iterations: 1
+        }, fs);
+
+        assert(fs.results.has('//server/share/scene/means_l.webp'));
+        assertAllUnder(fs, '//server/share/scene/');
+    });
+
+    it('should write LOD units next to lod-meta.json', async () => {
+        const pool = createChunkDataPool();
+        const createSource = () => dataTableToChunkSource(createMinimalTestData(), pool.chunkSize);
+        const fs = new MemoryFileSystem();
+        await writeLodSource({
+            filename: '//server/share/scene/lod-meta.json',
+            mainSource: createSource(),
+            envSource: createSource(),
+            iterations: 1,
+            chunkCount: 1,
+            chunkExtent: 16
+        }, fs);
+
+        for (const unit of ['0_0', 'env']) {
+            assert(fs.results.has(`//server/share/scene/${unit}/meta.json`));
+            assert(fs.results.has(`//server/share/scene/${unit}/means_l.webp`));
+        }
+        assertAllUnder(fs, '//server/share/scene/');
     });
 });
 
