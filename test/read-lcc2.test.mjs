@@ -15,10 +15,13 @@ import { fileURLToPath } from 'node:url';
 
 import { createTestDataTable } from './helpers/test-utils.mjs';
 import {
+    Column,
+    dataTableToChunkSource,
     MemoryReadFileSystem,
     MemoryFileSystem,
     WebPCodec,
     writeSog,
+    writeSource,
     writeSpz
 } from '../src/lib/index.js';
 import {
@@ -700,6 +703,49 @@ describe('readLcc2 (chunk format coverage)', () => {
             nonzero = Array.from(col.data.slice(3)).some(v => v !== 0);
         }
         assert.ok(nonzero, 'SH chunk region contains nonzero SH data');
+    });
+});
+
+describe('readLcc2 (SOG blind field named like SH)', () => {
+    it('keeps the field in one column when only some chunks have SH', async () => {
+        const name = 'f_rest_3';
+        const fs = new MemoryReadFileSystem();
+        for (const [i, id] of [17, 27].entries()) {
+            const dataTable = createTestDataTable(2, i === 0 ? { includeSH: true, shBands: 1 } : {});
+            // the writer sorts the two rows the other way round, so they are read as id, id + 1
+            dataTable.addColumn(new Column('field', new Uint32Array([id + 1, id])));
+            const source = dataTableToChunkSource(dataTable);
+            const { other } = source.meta.layouts;
+            source.meta = {
+                ...source.meta,
+                extraColumns: [{ name, type: 'uint32' }],
+                layouts: { ...source.meta.layouts, other: { ...other, fields: { [name]: other.fields.field } } }
+            };
+            const writeFs = new MemoryFileSystem();
+            await writeSource(
+                {
+                    filename: 'chunk.sog',
+                    outputFormat: 'sog-bundle',
+                    source,
+                    pool: createChunkDataPool(),
+                    options: { iterations: 2, sogBlind: [[{ column: name, encoding: 'u32' }]] }
+                },
+                writeFs
+            );
+            fs.set(`${i}.sog`, writeFs.results.get('chunk.sog'));
+        }
+        const meta = {
+            totalSplats: 4,
+            lodSplats: [4],
+            totalLevels: 1,
+            splatType: '.sog',
+            root: { splatFiles: ['0.sog', '1.sog'], child: [0, 1].map((n) => ({ data: { '3dgs': { name: n } } })) }
+        };
+        fs.set('meta.lcc2', new TextEncoder().encode(JSON.stringify(meta)));
+
+        const [merged] = await readLcc2(fs, 'meta.lcc2', opts());
+        const columns = merged.columns.filter((c) => c.name === name);
+        assert.deepStrictEqual(columns.map((c) => Array.from(c.data)), [[17, 18, 27, 28]]);
     });
 });
 
