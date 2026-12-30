@@ -1,4 +1,4 @@
-import { basename, dirname, resolve } from 'pathe';
+import { basename, dirname, join } from 'pathe';
 import { BoundingBox, Mat4, Quat, Vec3 } from 'playcanvas';
 
 import { createChunkDataPool } from '../chunk';
@@ -697,7 +697,7 @@ const writeLodSource = async (options: WriteLodSourceOptions, fs: FileSystem) =>
         sogIndex++;
         const envGroup = logger.group('env', { index: sogIndex, total: sogTotal });
         try {
-            const envPathname = resolve(outputDir, 'env/meta.json');
+            const envPathname = join(outputDir, 'env/meta.json');
 
             // ensure output folder exists before any files are written
             await fs.mkdir(dirname(envPathname));
@@ -817,7 +817,7 @@ const writeLodSource = async (options: WriteLodSourceOptions, fs: FileSystem) =>
 
         try {
             // ensure output folder exists before any files are written
-            const pathname = resolve(outputDir, `${lodValue}_${index}/meta.json`);
+            const pathname = join(outputDir, `${lodValue}_${index}/meta.json`);
             await fs.mkdir(dirname(pathname));
 
             await finishSogWrite(
