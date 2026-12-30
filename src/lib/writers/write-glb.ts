@@ -161,13 +161,20 @@ const buildBinaryBuffer = (dataTable: DataTable, numSplats: number, shBands: num
         normalized: true
     });
 
-    // KHR_gaussian_splatting:ROTATION (VEC4 float, xyzw order)
+    // KHR_gaussian_splatting:ROTATION (VEC4 float, xyzw order). rot_* are not
+    // necessarily unit length, but the extension requires unit quaternions
+    // (identity if degenerate)
     const rotData = new Float32Array(numSplats * 4);
     for (let i = 0; i < numSplats; i++) {
-        rotData[i * 4] = rot1[i]; // x
-        rotData[i * 4 + 1] = rot2[i]; // y
-        rotData[i * 4 + 2] = rot3[i]; // z
-        rotData[i * 4 + 3] = rot0[i]; // w
+        const len = Math.sqrt(rot0[i] * rot0[i] + rot1[i] * rot1[i] + rot2[i] * rot2[i] + rot3[i] * rot3[i]);
+        if (len === 0) {
+            rotData[i * 4 + 3] = 1;
+            continue;
+        }
+        rotData[i * 4] = rot1[i] / len; // x
+        rotData[i * 4 + 1] = rot2[i] / len; // y
+        rotData[i * 4 + 2] = rot3[i] / len; // z
+        rotData[i * 4 + 3] = rot0[i] / len; // w
     }
     segments.push({
         name: 'KHR_gaussian_splatting:ROTATION',
