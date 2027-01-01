@@ -54,6 +54,15 @@ type Options = {
     /** SPZ format version to write. Default: 4. */
     spzVersion?: 3 | 4;
 
+    /** UVGS map height and width in pixels. Default: 1024. */
+    uvgsSize?: number;
+
+    /** UVGS top-K layers per pixel. Default: 8. */
+    uvgsLayers?: number;
+
+    /** UVGS mapping: `'S'` spherical (default) or `'R'` equirectangular. */
+    uvgsMapping?: 'S' | 'R';
+
     /**
      * Write PLY opacity as the standard `opacity` logit even when some gaussian's opacity
      * exceeds 1 (it is clamped to 1), instead of `opacity_linear`, for tools that don't read

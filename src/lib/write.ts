@@ -4,7 +4,7 @@ import type { FileSystem } from './io/write';
 import { reduceBandsSource } from './ops';
 import type { DeviceCreator, Options } from './types';
 import { logger } from './utils';
-import { writeCsv, writeGlb, writeHtml, writeImage, writeSogSource, writeSpz, writeVoxel } from './writers';
+import { writeCsv, writeGlb, writeHtml, writeImage, writeSogSource, writeSpz, writeUvgs, writeVoxel } from './writers';
 import { writeCompressedPlySource } from './writers/write-compressed-ply';
 import { writePlyStreaming } from './writers/write-ply-streaming';
 import { writeSplatStreaming } from './writers/write-splat-streaming';
@@ -25,6 +25,7 @@ import { writeSplatStreaming } from './writers/write-splat-streaming';
  * - `html-bundle` - Self-contained HTML viewer (all assets embedded)
  * - `voxel` - Sparse voxel octree format for collision detection
  * - `image` - Rasterized RGBA image (lossless WebP) rendered from a camera view
+ * - `uvgs` - UV Gaussian Splatting maps stored as NumPy `.npy`
  */
 type OutputFormat =
     | 'csv'
@@ -39,7 +40,8 @@ type OutputFormat =
     | 'html'
     | 'html-bundle'
     | 'voxel'
-    | 'image';
+    | 'image'
+    | 'uvgs';
 
 /**
  * Determines the output format based on file extension and options.
@@ -82,6 +84,8 @@ const getOutputFormat = (filename: string, options: Options): OutputFormat => {
         return options.unbundled ? 'html' : 'html-bundle';
     } else if (lowerFilename.endsWith('.webp')) {
         return 'image';
+    } else if (lowerFilename.endsWith('.npy')) {
+        return 'uvgs';
     }
 
     throw new Error(`Unsupported output file type: ${filename}`);
@@ -178,7 +182,7 @@ type WriteSourceOptions = {
 /**
  * Write a {@link ChunkSource} to a file. Formats with a source writer
  * (`ply`, `sog`, `compressed-ply`, `splat`, `image`) consume the source
- * directly; the rest (`csv`, `spz`, `glb`, `html`, `voxel`) still take a
+ * directly; the rest (`csv`, `spz`, `glb`, `html`, `voxel`, `uvgs`) still take a
  * `DataTable`, so the source is materialized right here and the table stays
  * a private detail of those writers until each is ported.
  *
@@ -263,6 +267,18 @@ const writeSource = async (writeSourceOptions: WriteSourceOptions, fs: FileSyste
         }
         case 'csv':
             await writeCsv({ filename, dataTable: await materializeToDataTable(source, pool) }, fs);
+            break;
+        case 'uvgs':
+            await writeUvgs(
+                {
+                    filename,
+                    dataTable: await materializeToDataTable(source, pool),
+                    size: options.uvgsSize,
+                    layers: options.uvgsLayers,
+                    mapping: options.uvgsMapping
+                },
+                fs
+            );
             break;
         case 'spz':
             await writeSpz(

@@ -180,6 +180,9 @@ const cliOptionsConfig = {
     'lod-chunk-min': { type: 'string', default: '8' },
     'lod-file-count': { type: 'string', default: '' },
     'spz-version': { type: 'string', default: '4' },
+    'uvgs-size': { type: 'string', default: '1024' },
+    'uvgs-layers': { type: 'string', default: '8' },
+    'uvgs-mapping': { type: 'string', default: 'S' },
     'ply-logit-opacity': { type: 'boolean', default: false },
     'ply-inria': { type: 'boolean', default: false },
     'sog-version': { type: 'string', default: '3' },
@@ -515,6 +518,18 @@ const parseArguments = async () => {
     if (spzVersion !== 3 && spzVersion !== 4) {
         throw new Error(`Invalid spz-version value: ${v['spz-version']}. Must be 3 or 4.`);
     }
+    const uvgsSize = parseInteger(v['uvgs-size']);
+    if (!Number.isInteger(uvgsSize) || uvgsSize < 1) {
+        throw new Error(`Invalid uvgs-size value: ${v['uvgs-size']}. Must be an integer >= 1.`);
+    }
+    const uvgsLayers = parseInteger(v['uvgs-layers']);
+    if (!Number.isInteger(uvgsLayers) || uvgsLayers < 1) {
+        throw new Error(`Invalid uvgs-layers value: ${v['uvgs-layers']}. Must be an integer >= 1.`);
+    }
+    const uvgsMapping = String(v['uvgs-mapping']).toUpperCase();
+    if (uvgsMapping !== 'S' && uvgsMapping !== 'R') {
+        throw new Error(`Invalid uvgs-mapping value: ${v['uvgs-mapping']}. Must be S or R.`);
+    }
     const sogVersion = parseInteger(v['sog-version']);
     if (sogVersion !== 2 && sogVersion !== 3) {
         throw new Error(`Invalid sog-version value: ${v['sog-version']}. Must be 2 or 3.`);
@@ -702,6 +717,9 @@ const parseArguments = async () => {
             .filter((v) => !!v)
             .map(parseInteger),
         spzVersion: spzVersion as 3 | 4,
+        uvgsSize,
+        uvgsLayers,
+        uvgsMapping: uvgsMapping as 'S' | 'R',
         plyLogitOpacity: v['ply-logit-opacity'],
         plyInriaLayout: v['ply-inria'],
         sogVersion: sogVersion as 2 | 3,
@@ -963,13 +981,13 @@ USAGE
   • Use 'null' as output to discard file output.
 
 SUPPORTED INPUTS
-    .ply   .compressed.ply   .sog   .spz   meta.json   lod-meta.json   .ksplat   .splat   .glb   .csv   .mjs   .lcc   .lcc2
+    .ply   .compressed.ply   .sog   .spz   meta.json   lod-meta.json   .ksplat   .splat   .glb   .csv   .npy   .mjs   .lcc   .lcc2
 
     Input filenames may also be http(s):// URLs (downloaded on demand;
     .mjs generators are local-only).
 
 SUPPORTED OUTPUTS
-    .ply   .compressed.ply   .sog   .spz   meta.json   lod-meta.json   .glb   .csv   .html   .voxel.json   .webp   null
+    .ply   .compressed.ply   .sog   .spz   meta.json   lod-meta.json   .glb   .csv   .npy   .html   .voxel.json   .webp   null
 
 ACTIONS (executed in order; can be repeated)
     -t, --translate        <x,y,z>          Translate Gaussians by (x, y, z)
@@ -1038,6 +1056,12 @@ SOG COMPRESSION (.sog, meta.json, lod-meta.json, .html outputs)
 
 SPZ OUTPUT (.spz)
         --spz-version      <3|4>            The SPZ format version to write. Default: 4
+
+UVGS OUTPUT (.npy)
+        --uvgs-size        <n>              UV map height and width in pixels. Default: 1024
+        --uvgs-layers      <k>              Top-K Gaussians kept per UV pixel. Default: 8
+        --uvgs-mapping     <S|R>            Projection: S spherical, R equirectangular. Default: S
+                                            Export is lossy: Gaussians that lose the top-K contest are dropped.
 
 PLY OUTPUT (.ply)
         --ply-logit-opacity                 Write the standard opacity logit even when some gaussian's opacity

@@ -84,8 +84,8 @@ export { dataTableToChunkSource, materializeToDataTable } from './compat/data-ta
 export { processDataTable } from './process';
 
 // Individual readers (advanced use; ply/splat/spz/glb return a `ChunkSource`,
-// csv/ksplat/mjs/sog return a `DataTable`)
-export { readCsv, readGlb, readKsplat, readMjs, readPly, readSog, readSplat, readSpz } from './readers';
+// csv/ksplat/mjs/sog/uvgs return a `DataTable`)
+export { readCsv, readGlb, readKsplat, readMjs, readPly, readSog, readSplat, readSpz, readUvgs } from './readers';
 
 // Individual writers (advanced use; DataTable-input compat set)
 export {
@@ -97,9 +97,10 @@ export {
     writeHtml,
     writeImage,
     writeGlb,
-    writeVoxel
+    writeVoxel,
+    writeUvgs
 } from './writers';
-export type { WriteImageOptions, WriteVoxelOptions, VoxelMetadata } from './writers';
+export type { WriteImageOptions, WriteVoxelOptions, VoxelMetadata, WriteUvgsOptions, UvgsMapping } from './writers';
 
 // Camera animation tracks for multi-frame image output (editor project,
 // viewer settings, or a plain frame list)

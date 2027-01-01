@@ -11,8 +11,8 @@
 
 SplatTransform is an open source library and CLI tool for converting and editing Gaussian splats. It can:
 
-📥 Read PLY, Compressed PLY, SOG, Streamed SOG, SPZ, CSV, SPLAT, KSPLAT, LCC and LCC2 formats  
-📤 Write PLY, Compressed PLY, SOG, Streamed SOG, SPZ, GLB, CSV, HTML Viewer, LOD, Voxel and WebP image formats  
+📥 Read PLY, Compressed PLY, SOG, Streamed SOG, SPZ, CSV, UVGS, SPLAT, KSPLAT, LCC and LCC2 formats  
+📤 Write PLY, Compressed PLY, SOG, Streamed SOG, SPZ, GLB, CSV, UVGS, HTML Viewer, LOD, Voxel and WebP image formats  
 📊 Generate statistical summaries for data analysis  
 🔗 Merge multiple splats  
 🔄 Apply transformations to input splats  
@@ -90,6 +90,7 @@ splat-transform [GLOBAL] input [ACTIONS]  ...  output [ACTIONS]
 | `.mjs` | ✅ | ❌ | Generate a scene using an mjs script (Beta) |
 | `.glb` | ✅ | ✅ | Binary glTF with [KHR_gaussian_splatting](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_gaussian_splatting) extension |
 | `.csv` | ✅ | ✅ | Comma-separated values spreadsheet |
+| `.npy` | ✅ | ✅ | UVGS maps (spherical / equirectangular UV Gaussian Splatting) |
 | `.html` | ❌ | ✅ | HTML viewer app (single-page or unbundled) based on SOG |
 | `.voxel.json` | ❌ | ✅ | Sparse voxel octree for collision detection |
 | `.webp` | ❌ | ✅ | Lossless WebP image rendered from a camera view via GPU rasterizer |

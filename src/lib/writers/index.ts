@@ -10,5 +10,7 @@ export type { WriteLodSourceOptions } from './write-lod';
 export { writePly } from './write-ply';
 export { writeSog, writeSogSource } from './write-sog';
 export { writeSpz } from './write-spz';
+export { writeUvgs } from './write-uvgs';
+export type { UvgsMapping, WriteUvgsOptions } from './write-uvgs';
 export { writeVoxel } from './write-voxel';
 export type { WriteVoxelOptions, VoxelMetadata } from './write-voxel';

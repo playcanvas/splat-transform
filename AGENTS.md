@@ -206,9 +206,9 @@ Read and write operations use abstract interfaces so the same code works in brow
 
 ### Supported Formats
 
-**Input**: PLY, splat, KSplat, SOG, Streamed SOG, SPZ, LCC, LCC2, MJS, CSV
+**Input**: PLY, splat, KSplat, SOG, Streamed SOG, SPZ, LCC, LCC2, MJS, CSV, UVGS
 
-**Output**: PLY, compressed PLY, SOG, SOG-bundle, SPZ, GLB, CSV, HTML, HTML-bundle, LOD, voxel, image (WebP)
+**Output**: PLY, compressed PLY, SOG, SOG-bundle, SPZ, GLB, CSV, UVGS, HTML, HTML-bundle, LOD, voxel, image (WebP)
 
 Each reader lives in `src/lib/readers/read-<format>.ts` and each writer in `src/lib/writers/write-<format>.ts`.
 

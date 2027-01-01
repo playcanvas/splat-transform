@@ -12,6 +12,7 @@ import {
     readSogSource,
     readSplat,
     readSpz,
+    readUvgs,
     statSogSource,
     statSpzSource
 } from './readers';
@@ -35,8 +36,9 @@ import type { Options, Param } from './types';
  * - `mjs` - JavaScript module generator
  * - `glb` - Binary glTF with KHR_gaussian_splatting extension
  * - `csv` - Numeric comma-separated values produced by splat-transform
+ * - `uvgs` - UV Gaussian Splatting maps stored as NumPy `.npy`
  */
-type InputFormat = 'mjs' | 'ksplat' | 'splat' | 'sog' | 'ply' | 'spz' | 'lcc' | 'lcc2' | 'lod' | 'glb' | 'csv';
+type InputFormat = 'mjs' | 'ksplat' | 'splat' | 'sog' | 'ply' | 'spz' | 'lcc' | 'lcc2' | 'lod' | 'glb' | 'csv' | 'uvgs';
 
 /**
  * Determines the input format based on file extension.
@@ -92,6 +94,8 @@ const getInputFormat = (filename: string): InputFormat => {
         return 'glb';
     } else if (lowerFilename.endsWith('.csv')) {
         return 'csv';
+    } else if (lowerFilename.endsWith('.npy')) {
+        return 'uvgs';
     }
 
     throw new Error(`Unsupported input file type: ${filename}`);
@@ -119,7 +123,7 @@ type ReadFileOptions = {
  *
  * Readers are chunk-native: `ply`/`splat`/`spz`/`glb`/`lcc`/`lcc2`/`lod` return lazy /
  * streaming sources whose `close()` releases the underlying file(s); whole-blob
- * formats (`sog`/`mjs`/`ksplat`/`csv`) are decoded up front and returned resident.
+ * formats (`sog`/`mjs`/`ksplat`/`csv`/`uvgs`) are decoded up front and returned resident.
  * Callers that need a `DataTable` materialize at their own boundary (and call
  * `source.close()` when done).
  *
@@ -195,6 +199,11 @@ const readFile = async (readFileOptions: ReadFileOptions): Promise<ChunkSource[]
         if (inputFormat === 'glb') return [await readGlb(source, pool)];
         if (inputFormat === 'csv') {
             const dataTable = await readCsv(source);
+            source.close();
+            return [dataTableToChunkSource(dataTable)];
+        }
+        if (inputFormat === 'uvgs') {
+            const dataTable = await readUvgs(source);
             source.close();
             return [dataTableToChunkSource(dataTable)];
         }

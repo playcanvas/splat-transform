@@ -7,3 +7,4 @@ export type { PlyData } from './read-ply';
 export { readSog, readSogSource, statSogSource } from './read-sog';
 export { readSplat } from './read-splat';
 export { readSpz, statSpzSource } from './read-spz';
+export { readUvgs } from './read-uvgs';
