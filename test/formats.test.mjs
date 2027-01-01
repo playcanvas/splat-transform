@@ -1122,6 +1122,59 @@ describe('SPZ Format (Output)', () => {
         assert.strictEqual(readBack.numRows, testData.numRows);
         assert.strictEqual(readBack.transform.equals(Transform.PLY), true);
     });
+
+    // Write the test scene with its first gaussians moved to `coords` ([x, y, z] each).
+    const writeWithPositions = async (coords, version = 4) => {
+        const dataTable = testData.clone();
+        coords.forEach((coord, row) => {
+            ['x', 'y', 'z'].forEach((name, axis) => {
+                dataTable.getColumnByName(name).data[row] = coord[axis];
+            });
+        });
+        const writeFs = new MemoryFileSystem();
+        await writeSpz({ filename: 'far.spz', dataTable, version }, writeFs);
+        return { dataTable, bytes: writeFs.results.get('far.spz') };
+    };
+
+    for (const version of [3, 4]) {
+        for (const [coords, fractionalBits] of [
+            [[[2047.5, -2047.5, 0.25]], 12],
+            [[[2048, 0, 0]], 11],
+            [[[5000.25, -9000.5, 12.125], [4999.5, -8999.25, -3]], 9],
+            [[[-451234.5, 3.25, 5411234]], 0]
+        ]) {
+            it(`stores coordinates up to ${Math.max(...coords.flat().map(Math.abs))} in SPZ${version}`, async () => {
+                const { dataTable, bytes } = await writeWithPositions(coords, version);
+
+                // both this reader and the reference decoder must put every gaussian back
+                const spz = await getSpzModule();
+                const cloud = await spz.loadSpzFromBuffer(bytes.slice(), { to: spz.CoordinateSystem.UNSPECIFIED });
+                const decoded = [await readSpzTable(new BufferReadSource(bytes)), gaussianCloudToDataTable(cloud)];
+                for (const table of decoded) {
+                    for (const name of ['x', 'y', 'z']) {
+                        const expected = dataTable.getColumnByName(name).data;
+                        const actual = table.getColumnByName(name).data;
+                        for (let i = 0; i < dataTable.numRows; i++) {
+                            const error = Math.abs(actual[i] - expected[i]);
+                            assert.ok(
+                                error <= 0.5 * 2 ** -fractionalBits,
+                                `${name}[${i}]: wrote ${expected[i]}, read ${actual[i]}`
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    it('keeps the full 12 fractional bits in SPZ when every coordinate fits', async () => {
+        const { bytes } = await writeWithPositions([[2047.5, -2047.5, 0.25]]);
+        assert.strictEqual(bytes[13], 12);
+    });
+
+    it('rejects coordinates that SPZ cannot store', async () => {
+        await assert.rejects(writeWithPositions([[1e7, 0, 0]]), /spz cannot store coordinates past ±8388607/);
+    });
 });
 
 describe('SPZ pure-JS decoder vs @adobe/spz (raw decode)', () => {
